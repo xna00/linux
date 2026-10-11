@@ -21,6 +21,7 @@
 
 #define HFI_CMD_SYS_INIT				0x10001
 #define HFI_CMD_SYS_PC_PREP				0x10002
+#define HFI_CMD_SYS_SET_RESOURCE			0x10003
 #define HFI_CMD_SYS_SET_PROPERTY			0x10005
 #define HFI_CMD_SYS_GET_PROPERTY			0x10006
 #define HFI_CMD_SYS_SESSION_INIT			0x10007
@@ -68,6 +69,9 @@
 #define HFI_PROPERTY_PARAM_BUFFER_SIZE_ACTUAL				0x20100c
 
 #define HFI_PROPERTY_CONFIG_BUFFER_REQUIREMENTS		0x202001
+#define HFI_PROPERTY_PARAM_VDEC_OUTPUT_ORDER		0x1203005
+#define HFI_OUTPUT_ORDER_DISPLAY			0x1000001
+#define HFI_OUTPUT_ORDER_DECODE			0x1000002
 
 #define HFI_PROPERTY_PARAM_VDEC_DPB_COUNTS		0x120300e
 #define HFI_PROPERTY_CONFIG_VDEC_ENTROPY		0x1204004
@@ -83,6 +87,13 @@
 
 #define HFI_PROPERTY_SYS_CODEC_POWER_PLANE_CTRL		0x5
 #define HFI_PROPERTY_SYS_IMAGE_VERSION			0x6
+#define HFI_PROPERTY_SYS_DEBUG_CONFIG			0x1
+
+#define HFI_DEBUG_MSG_ERROR				0x00000008
+#define HFI_DEBUG_MSG_FATAL				0x00000010
+#define HFI_DEBUG_MODE_QUEUE				0x00000001
+
+#define HFI_RESOURCE_SYSCACHE				0x00000002
 
 #define HFI_PROPERTY_PARAM_FRAME_SIZE			0x1001
 #define HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_INFO	0x1002
@@ -98,8 +109,11 @@
 #define HFI_PROPERTY_PARAM_VDEC_PIC_STRUCT		0x1003009
 #define HFI_PROPERTY_PARAM_VDEC_COLOUR_SPACE		0x100300a
 #define HFI_CORE_ID_1					1
+#define HFI_CORE_ID_2					2
 #define HFI_COLOR_FORMAT_NV12				0x02
 #define HFI_COLOR_FORMAT_NV12_UBWC			0x8002
+#define HFI_COLOR_FORMAT_YUV420_TP10_UBWC		0xc002
+#define HFI_COLOR_FORMAT_P010				0x4003
 
 #define HFI_MSG_SYS_INIT				0x20001
 #define HFI_MSG_SYS_SESSION_INIT			0x20006
@@ -193,6 +207,13 @@ struct hfi_sys_init_pkt {
 struct hfi_sys_set_property_pkt {
 	struct hfi_pkt_hdr hdr;
 	u32 num_properties;
+	u32 data[];
+};
+
+struct hfi_sys_set_resource_pkt {
+	struct hfi_pkt_hdr hdr;
+	u32 resource_handle;
+	u32 resource_type;
 	u32 data[];
 };
 
@@ -319,6 +340,13 @@ struct hfi_msg_session_init_done_pkt {
 	u32 data[];
 };
 
+struct hfi_msg_session_property_info_pkt {
+	struct hfi_session_hdr_pkt shdr;
+	u32 num_properties;
+	u32 property;
+	u8 data[];
+};
+
 struct hfi_msg_sys_property_info_pkt {
 	struct hfi_pkt_hdr hdr;
 	u32 num_properties;
@@ -333,6 +361,11 @@ struct hfi_msg_session_flush_done_pkt {
 
 struct hfi_enable {
 	u32 enable;
+};
+
+struct hfi_debug_config {
+	u32 debug_config;
+	u32 debug_mode;
 };
 
 struct hfi_profile_level {
