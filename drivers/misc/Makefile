@@ -73,3 +73,4 @@ obj-$(CONFIG_MISC_RP1)		+= rp1/
 obj-$(CONFIG_INTEL_SSEI)	+= issei/
 obj-$(CONFIG_TC9564_PCI)	+= tc9564-pci.o
 obj-$(CONFIG_MHI_USERCHAN)	+= mhi_userchan.o
+obj-$(CONFIG_CRUX_MHI_SHAREDMEM)	+= crux_mhi_sharedmem.o
