@@ -15,6 +15,7 @@
 #include <linux/elf.h>
 #include <linux/firmware.h>
 #include <linux/firmware/qcom/qcom_scm.h>
+#include <linux/firmware/qcom/qcom_pas.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
 #include <linux/module.h>
@@ -257,12 +258,12 @@ static int npu_pas_boot(struct npu_pas *npu)
 		ret = PTR_ERR(md);
 		goto err_fw;
 	}
-	ret = qcom_scm_pas_init_image(npu->pas_id, md, md_len, NULL);
+	ret = qcom_pas_init_image(npu->pas_id, md, md_len, NULL);
 	kfree(md);
 	if (ret)
 		goto err_fw;
 
-	ret = qcom_scm_pas_mem_setup(npu->pas_id, phys, setup_size);
+	ret = qcom_pas_mem_setup(npu->pas_id, phys, setup_size);
 	if (ret)
 		goto err_fw;
 
@@ -272,7 +273,7 @@ static int npu_pas_boot(struct npu_pas *npu)
 	if (ret)
 		goto err_fw;
 
-	ret = qcom_scm_pas_auth_and_reset(npu->pas_id);
+	ret = qcom_pas_auth_and_reset(npu->pas_id);
 	dev_info(npu->dev, "npu-pas: auth_and_reset = %d\n", ret);
 	if (ret)
 		goto err_fw;
@@ -296,7 +297,7 @@ static void npu_pas_shutdown(struct npu_pas *npu)
 	if (!npu->booted)
 		return;
 
-	qcom_scm_pas_shutdown(npu->pas_id);
+	qcom_pas_shutdown(npu->pas_id);
 	if (npu->dom && npu->iommu_attached && npu->region_va) {
 		iommu_unmap(npu->dom, npu->region_pa, NPU_FW_SIZE);
 		iommu_detach_device(npu->dom, npu->dev);

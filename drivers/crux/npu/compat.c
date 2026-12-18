@@ -27,6 +27,7 @@
 #include <linux/soc/qcom/mdt_loader.h>
 #include <linux/soc/qcom/qcom_aoss.h>
 #include <linux/firmware/qcom/qcom_scm.h>
+#include <linux/firmware/qcom/qcom_pas.h>
 #include <linux/clk.h>
 
 #define NPU_GDSCR	0x9911028UL
@@ -387,11 +388,11 @@ static int npu_pas_boot(void)
 		release_firmware(fw);
 		return PTR_ERR(md);
 	}
-	ret = qcom_scm_pas_init_image(npu_pas_id, md, md_len, NULL);
+	ret = qcom_pas_init_image(npu_pas_id, md, md_len, NULL);
 	kfree(md);
 	if (ret)
 		goto out;
-	ret = qcom_scm_pas_mem_setup(npu_pas_id, phys, setup_size);
+	ret = qcom_pas_mem_setup(npu_pas_id, phys, setup_size);
 	if (ret)
 		goto out;
 	ret = qcom_mdt_load_no_init(dev, fw, fwname, va, phys, NPU_MEM_SIZE,
@@ -399,7 +400,7 @@ static int npu_pas_boot(void)
 	if (ret)
 		goto out;
 	npu_verify_region(fw, va, seg, nseg, min_addr, relocatable);
-	ret = qcom_scm_pas_auth_and_reset(npu_pas_id);
+	ret = qcom_pas_auth_and_reset(npu_pas_id);
 	pr_info("msm_npu-pas: auth_and_reset = %d\n", ret);
 out:
 	release_firmware(fw);
@@ -439,7 +440,7 @@ void subsystem_put(void *subsystem)
 	if (!npu_booted)
 		return;
 	/* 像安卓那样：最后一个用户关闭就停掉子系统，下次 open 重新完整加载 */
-	ret = qcom_scm_pas_shutdown(npu_pas_id);
+	ret = qcom_pas_shutdown(npu_pas_id);
 	pr_info("msm_npu-pas: pas_shutdown(%u) = %d\n", npu_pas_id, ret);
 	npu_booted = 0;
 }
@@ -454,7 +455,7 @@ void npu_compat_free_region(void)
 	if (!npu_region_va)
 		return;
 	if (npu_booted) {
-		qcom_scm_pas_shutdown(npu_pas_id);
+		qcom_pas_shutdown(npu_pas_id);
 		npu_booted = 0;
 	}
 	dma_free_coherent(npu_owner_dev, NPU_MEM_SIZE, npu_region_va,
