@@ -7,3 +7,4 @@ mhi_pci_generic-y += pci_generic.o
 obj-y += clients/
 
 obj-$(CONFIG_MHI_SAHARA) += mhi_sahara.o
+obj-$(CONFIG_MHI_SAHARA_SDX50M) += mhi_sahara_sdx50m.o
