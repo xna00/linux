@@ -12,13 +12,21 @@
  */
 
 &soc {
-	disp_vci_vreg: disp_vci_vreg {
+	/*
+	 * [crux 2026-12-30] tlmm7 是无线充接收芯片 rx1619 的使能脚
+	 * （stock DT rx,enable = <&tlmm 7>，vendor 驱动低电平使能）。
+	 * 之前这里误建为面板 disp_vci_vreg，面板亮屏时把它拉高，
+	 * 结果一息屏无线充在线、一亮屏接收端被禁用 -> DCIN 掉电循环。
+	 * 面板 vci 实际是 pm8150_l13（见 panel 节点 vci-supply）。
+	 */
+	wl_rx_enable: wl_rx_enable {
 		compatible = "regulator-fixed";
-		regulator-name = "disp_vci_vreg_gpio7";
-		start-delay-us = <4000>;
-		enable-active-high;
+		regulator-name = "wl_rx_enable";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&tlmm 7 GPIO_ACTIVE_LOW>;
 		regulator-boot-on;
-		gpio = <&tlmm 7 0>;
+		regulator-always-on;
 	};
 
 	disp_vci_vreg_f1x: disp_vci_vreg_f1x {
@@ -34,12 +42,12 @@
 &tlmm {
 	sde_dsi_active: sde_dsi_active {
 		mux {
-			pins = "gpio11", "gpio7";
+			pins = "gpio11";
 			function = "gpio";
 		};
 
 		config {
-			pins = "gpio11", "gpio7";
+			pins = "gpio11";
 			drive-strength = <8>;
 			bias-disable;
 		};
@@ -47,12 +55,12 @@
 
 	sde_dsi_suspend: sde_dsi_suspend {
 		mux {
-			pins = "gpio11", "gpio7";
+			pins = "gpio11";
 			function = "gpio";
 		};
 
 		config {
-			pins = "gpio11", "gpio7";
+			pins = "gpio11";
 			drive-strength = <2>;
 			bias-pull-down;
 		};
@@ -119,7 +127,8 @@
 
 		vddio-supply = <&panel_vddio_vreg>;
 		vcie-supply = <&disp_vci_vreg_f1x>;
-		vci-supply = <&disp_vci_vreg>;
+		/* stock: sde_dsi vci-supply = <&pm8150_l13> (2.704V) */
+		vci-supply = <&vreg_l13a_2p7>;
 
 		reset-gpios = <&tlmm 11 GPIO_ACTIVE_LOW>;
 

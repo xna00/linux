@@ -48,6 +48,8 @@ static int nxp_nci_open(struct nci_dev *ndev)
 
 	info->mode = NXP_NCI_MODE_NCI;
 
+	dev_info(&ndev->nfc_dev->dev, "crux-nfc: NCI open (set_mode=%d)\n", r);
+
 open_exit:
 	mutex_unlock(&info->info_lock);
 	return r;
@@ -169,9 +171,13 @@ int nxp_nci_probe(void *phy_id, struct device *pdev,
 	nci_set_drvdata(info->ndev, info);
 	r = nci_register_device(info->ndev);
 	if (r < 0) {
+		dev_err(pdev, "crux-nfc: nci_register_device failed: %d\n", r);
 		nci_free_device(info->ndev);
 		return r;
 	}
+
+	dev_info(pdev, "crux-nfc: nci device registered (max_payload=%u)\n",
+		 max_payload);
 
 	*ndev = info->ndev;
 	return r;
@@ -186,14 +192,19 @@ void nxp_nci_remove(struct nci_dev *ndev)
 		nxp_nci_fw_work_complete(info, -ESHUTDOWN);
 	cancel_work_sync(&info->fw_info.work);
 
-	mutex_lock(&info->info_lock);
-
-	if (info->phy_ops->set_mode)
-		info->phy_ops->set_mode(info->phy_id, NXP_NCI_MODE_COLD);
-
+	/*
+	 * Do not hold info_lock here: if the device is up,
+	 * nci_unregister_device() -> nci_close_device() calls
+	 * nxp_nci_close(), which takes info_lock itself and would
+	 * deadlock with the caller.
+	 */
 	nci_unregister_device(ndev);
 	nci_free_device(ndev);
 
+	mutex_lock(&info->info_lock);
+	if (info->mode != NXP_NCI_MODE_COLD && info->phy_ops->set_mode)
+		info->phy_ops->set_mode(info->phy_id, NXP_NCI_MODE_COLD);
+	info->mode = NXP_NCI_MODE_COLD;
 	mutex_unlock(&info->info_lock);
 }
 EXPORT_SYMBOL(nxp_nci_remove);

@@ -289,6 +289,7 @@ struct fts_hw_platform_data {
 	int x_axis_max;
 	int y_axis_max;
 	bool auto_fw_update;
+	bool disable_cold_reset;
 #ifdef CONFIG_TOUCHSCREEN_HEATMAP
 	bool heatmap_mode_full_init;
 #endif
@@ -442,6 +443,7 @@ struct fts_ts_info {
 
 	spinlock_t fts_int;	/* Spinlock to protect interrupt toggling */
 	bool irq_enabled;	/* Interrupt state */
+	bool irq_installed;	/* [crux] threaded IRQ is registered */
 	bool cold_boot_done;	/* C: first-boot true cold power cycle done */
 
 	struct mutex bus_mutex;	/* Protect access to the bus */

@@ -299,6 +299,27 @@ config VIDEO_IMX471
 	  To compile this driver as a module, choose M here: the
 	  module will be called imx471.
 
+config VIDEO_IMX481
+	tristate "Sony IMX481 sensor support"
+	depends on OF
+	help
+	  This is a Video4Linux2 sensor driver for the Sony IMX481
+	  16 megapixel camera sensor. It supports raw Bayer capture,
+	  exposure and analogue gain controls over a MIPI D-PHY link.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called imx481.
+
+config VIDEO_IMX586
+	tristate "Sony IMX586 sensor support"
+	depends on OF
+	help
+	  This is a Video4Linux2 sensor driver for the Sony
+	  IMX586 48MP camera sensor.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called imx586.
+
 config VIDEO_IMX678
 	tristate "Sony IMX678 sensor support"
 	depends on GPIOLIB
@@ -804,6 +825,16 @@ config VIDEO_S5K3M5
 	  To compile this driver as a module, choose M here: the
 	  module will be called s5k3m5.
 
+config VIDEO_S5K3T1
+	tristate "Samsung S5K3T1 sensor support"
+	select V4L2_CCI_I2C
+	help
+	  This is a V4L2 sensor driver for Samsung S5K3T1 20MP raw
+	  camera sensor.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called s5k3t1.
+
 config VIDEO_S5K5BAF
 	tristate "Samsung S5K5BAF sensor support"
 	help
@@ -909,12 +940,13 @@ config VIDEO_AD5820
 	  It is used for example in Nokia N900 (RX-51).
 
 config VIDEO_AK7375
-	tristate "AK7375 lens voice coil support"
+	tristate "AK7345/AK7374/AK7375 lens voice coil support"
 	help
-	  This is a driver for the AK7375 camera lens voice coil.
-	  AK7375 is a 12 bit DAC with 120mA output current sink
-	  capability. This is designed for linear control of
-	  voice coil motors, controlled via I2C serial interface.
+	  This is a driver for the AK7345, AK7374 and AK7375 camera lens
+	  voice coils. AK7375 is a 12 bit DAC with 120mA output current
+	  sink capability; AK7374 is a 10-bit VCM driver. Both are
+	  designed for linear control of voice coil motors, controlled
+	  via I2C serial interface.
 
 config VIDEO_DW9714
 	tristate "DW9714 lens voice coil support"

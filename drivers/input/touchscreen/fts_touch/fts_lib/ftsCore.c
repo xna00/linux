@@ -902,7 +902,13 @@ int fts_enableInterrupt(bool enable)
 
 	if (enable == info->irq_enabled)
 		pr_debug("Interrupt is already set (enable = %d).\n", enable);
-	else {
+	else if (!info->irq_installed) {
+		/* [crux 2026-12-28] IRQ not registered (failed recovery left it
+		 * freed): only record the state, never touch a freed virq.
+		 */
+		info->irq_enabled = enable;
+		pr_debug("Interrupt not installed, state=%d.\n", enable);
+	} else {
 		info->irq_enabled = enable;
 		if (enable) {
 			enable_irq(getClient()->irq);

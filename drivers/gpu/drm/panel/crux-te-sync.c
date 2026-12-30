@@ -742,9 +742,19 @@ static int crux_te_probe(struct platform_device *pdev)
     if (IS_ERR(t->tiles[3]))
         return PTR_ERR(t->tiles[3]);
     t->tlmm = t->tiles[2];   /* gpio8 在 north tile */
-    t->gop = devm_ioremap(&pdev->dev, CRUX_GOP_PHYS, CRUX_GOP_SIZE);
-    if (!t->gop)
-        return -ENOMEM;
+    /*
+     * [crux] GOP 帧缓冲在 DT 里是 reserved-memory（没有 no-map），仍属于
+     * System RAM，devm_ioremap 会 WARN "ioremap attempted on RAM pfn" 并返回
+     * NULL，导致整个观测器 probe -ENOMEM。改用 memremap(WB) 走线性映射；
+     * 这只是可选的取证窗口，映射不到也不该阻止 stats/rate/te_pin 调试口。
+     */
+    t->gop = devm_memremap(&pdev->dev, CRUX_GOP_PHYS, CRUX_GOP_SIZE,
+                           MEMREMAP_WB);
+    if (IS_ERR(t->gop)) {
+        dev_warn(&pdev->dev, "[crux-te] GOP window unavailable (%ld), gop debugfs disabled\n",
+                 PTR_ERR(t->gop));
+        t->gop = NULL;
+    }
 
     /*
      * [crux 2026-11-06] 拿住 DPU 的引用：后面所有寄存器读取都靠它的

@@ -774,7 +774,12 @@ static int samsung_ea8076_f1s_probe(struct mipi_dsi_device *dsi)
 	props.max_brightness = 2047;
 	props.brightness = 100;  /* crux: 保持 5% (100/2047) */
 
-	ctx->bl = devm_backlight_device_register(dev, "ea8076-f1s", dev, ctx,
+	/*
+	 * [crux] 名字必须是 panel0-backlight：SLPI 的 TCS3701 驱动通过
+	 * hexagonrpcd 读 /sys/class/backlight/panel0-backlight/{brightness,
+	 * max_brightness} 判断背光是否打开，读不到就直接 return 不报 lux。
+	 */
+	ctx->bl = devm_backlight_device_register(dev, "panel0-backlight", dev, ctx,
 						 &samsung_ea8076_f1s_bl_ops, &props);
 	if (IS_ERR(ctx->bl))
 		return dev_err_probe(dev, PTR_ERR(ctx->bl),

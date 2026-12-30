@@ -18,6 +18,9 @@
 #define S5K3M5_MCLK_FREQ_24MHZ		(24 * HZ_PER_MHZ)
 #define S5K3M5_DATA_LANES		4
 
+#define S5K3M5_NATIVE_WIDTH		4208
+#define S5K3M5_NATIVE_HEIGHT		3120
+
 /* Register map is similar to MIPI CCS compliant camera sensors */
 #define S5K3M5_REG_CHIP_ID		CCI_REG16(0x0000)
 #define S5K3M5_CHIP_ID			0x30d5
@@ -1041,24 +1044,22 @@ static int s5k3m5_get_selection(struct v4l2_subdev *sd,
 				struct v4l2_subdev_state *sd_state,
 				struct v4l2_subdev_selection *sel)
 {
-	struct s5k3m5 *s5k3m5 = to_s5k3m5(sd);
-
 	if (sel->which != V4L2_SUBDEV_FORMAT_ACTIVE)
 		return -EINVAL;
 
 	switch (sel->target) {
+	case V4L2_SEL_TGT_NATIVE_SIZE:
 	case V4L2_SEL_TGT_CROP:
+	case V4L2_SEL_TGT_CROP_DEFAULT:
 	case V4L2_SEL_TGT_CROP_BOUNDS:
 		sel->r.left = 0;
 		sel->r.top = 0;
-		sel->r.width = s5k3m5->mode->width;
-		sel->r.height = s5k3m5->mode->width;
+		sel->r.width = S5K3M5_NATIVE_WIDTH;
+		sel->r.height = S5K3M5_NATIVE_HEIGHT;
 		return 0;
 	default:
 		return -EINVAL;
 	}
-
-	return 0;
 }
 
 static int s5k3m5_init_state(struct v4l2_subdev *sd,
