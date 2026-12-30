@@ -143,22 +143,27 @@
 };
 
 &i2c9 {
-	nq@28 {
-		compatible = "qcom,nq-nci";
+	status = "ok";
+
+	/* NFC：NXP SN100T（原厂 qcom,nq-nci），主线 nxp,nxp-nci-i2c 驱动。
+	 * irq=gpio47（边沿上升触发：gpio47 上拉空闲为高，芯片数据就绪时
+	 * 拉高产生上升沿；不能用 LEVEL_HIGH，否则芯片未上电时上拉高电平
+	 * 会持续触发 IRQ 风暴）、ven(enable)=gpio36、
+	 * firm=gpio48（低=NCI 模式）、clkreq=gpio113（芯片自有时钟，原厂无
+	 * qcom,clk-src → clk_pin_voting=false，无需主机提供时钟，故不接）。 */
+	nfc@28 {
+		compatible = "nxp,nxp-nci-i2c";
 		reg = <0x28>;
 
-		qcom,nq-irq = <&tlmm 47 0>;
-		qcom,nq-ven = <&tlmm 36 0>;
-		qcom,nq-firm = <&tlmm 48 0>;
-		qcom,nq-clkreq = <&tlmm 113 0>;
-
 		interrupt-parent = <&tlmm>;
-		interrupts = <47 0>;
+		interrupts = <47 IRQ_TYPE_EDGE_RISING>;
 		interrupt-names = "nfc_irq";
 
-		pinctrl-names = "nfc_active", "nfc_suspend";
+		enable-gpios = <&tlmm 36 GPIO_ACTIVE_HIGH>;
+		firmware-gpios = <&tlmm 48 GPIO_ACTIVE_HIGH>;
+
+		pinctrl-names = "default";
 		pinctrl-0 = <&nfc_int_active &nfc_enable_active &nfc_clk_req_active>;
-		pinctrl-1 = <&nfc_int_suspend &nfc_enable_suspend &nfc_clk_req_suspend>;
 	};
 };
 
@@ -184,113 +189,32 @@
 		pinctrl-1 = <&ts_int_suspend &ts_reset_suspend>;
 
 		firmware-name = "ftm5_fw.ftb";
+		/* crux: skip auto FW update (chip FW 0054 works) and the
+		 * power cycle that leaves the chip unresponsive afterwards
+		 */
+		st,disable-auto-fw-update;
+		st,disable-cold-reset;
 	};
 };
 
 &i2c7 {
+	status = "ok";
+
+	/* 振动马达：AW8697 LRA（stock aw8697_haptic@5A）
+	 * 主线驱动 awinic,aw8697；reset gpio6（低有效，拉低复位）、
+	 * irq gpio27（上拉输入）；供电为常开轨，无需显式 regulator */
 	aw8697_haptic@5a {
-		compatible = "awinic,aw8697_haptic";
-		reg = <0x5A>;
-		reset-gpio = <&tlmm 6 0>;
-		irq-gpio = <&tlmm 27 0>;
-		vib_mode = < 0 >;
-		vib_f0_pre = < 1700 >;
-		vib_f0_cali_percen = < 7 >;
-		vib_cont_drv_lev = < 88 >;
-		vib_cont_drv_lvl_ov = < 88 >;
-		vib_cont_td = < 0xf06c >;
-		vib_cont_zc_thr = < 0x08f8 >;
-		vib_cont_num_brk = < 3 >;
-		vib_f0_coeff = < 260 >;
-		vib_f0_trace_parameter = < 9 3 1 31 >;
-		vib_bemf_config = < 0 0x08 0x03 0xf8 >;
-		vib_sw_brake = < 0x2c >;
-		vib_tset = < 0x12 >;
-		vib_r_spare = < 0x68 >;
-		vib_bstdbg = < 0x30 0xeb 0xd4 0 0 0 >;
-		vib_effect_id_boundary = < 10 >;
-		vib_effect_max = < 170 >;
-		vib_trig_config = < 0 1 0 1 2
-					0 1 0 1 2
-					0 1 0 1 2 >;
-		vib_bst_vol_default = < 0x1b >;
-		vib_bst_vol_ram = < 0x1b >;
-		vib_bst_vol_rtp = < 0x16 >;
-		pinctrl-names = "aw8697_reset_reset","aw8697_reset_active","aw8697_interrupt_active";
-		pinctrl-0 = <&msm_gpio_6>;
-		pinctrl-1 = <&msm_gpio_6_output_high>;
-		pinctrl-2 = <&msm_gpio_27>;
+		compatible = "awinic,aw8697";
+		reg = <0x5a>;
+
+		reset-gpios = <&tlmm 6 GPIO_ACTIVE_LOW>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <27 IRQ_TYPE_EDGE_FALLING>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&msm_gpio_27>;
+
 		status = "ok";
-		wf_0 {
-			qcom,effect-id = <0>;
-			qcom,wf-vmax-mv = <3600>;
-			qcom,wf-pattern = [3e 3e];
-			qcom,wf-brake-pattern = [02 01 00 00];
-			qcom,wf-play-rate-us = <20000>;
-		};
-		wf_1 {
-			qcom,effect-id = <1>;
-			qcom,wf-vmax-mv = <3600>;
-			qcom,wf-pattern = [7e 3e];
-			qcom,wf-brake-pattern = [03 01 00 00];
-			qcom,wf-play-rate-us = <20000>;
-		};
-		wf_2 {
-			qcom,effect-id = <2>;
-			qcom,wf-vmax-mv = <3600>;
-			qcom,wf-pattern = [7e 3e];
-			qcom,wf-brake-pattern = [02 01 00 00];
-			qcom,wf-play-rate-us = <20000>;
-		};
-		wf_3 {
-			qcom,effect-id = <3>;
-			qcom,wf-vmax-mv = <3600>;
-			qcom,wf-pattern = [3e 3e];
-			qcom,wf-brake-pattern = [02 01 00 00];
-			qcom,wf-play-rate-us = <20000>;
-		};
-		wf_4 {
-			qcom,effect-id = <4>;
-			qcom,wf-vmax-mv = <3600>;
-			qcom,wf-pattern = [3e 3e];
-			qcom,wf-brake-pattern = [02 01 00 00];
-			qcom,wf-play-rate-us = <28000>;
-		};
-		wf_5 {
-			qcom,effect-id = <5>;
-			qcom,wf-vmax-mv = <3600>;
-			qcom,wf-pattern = [7e 7e 7e];
-			qcom,wf-brake-pattern = [03 03 01 00];
-			qcom,wf-play-rate-us = <20000>;
-		};
-		wf_6 {
-			qcom,effect-id = <6>;
-			qcom,wf-vmax-mv = <3600>;
-			qcom,wf-pattern = [3e 3e];
-			qcom,wf-brake-pattern = [02 01 00 00];
-			qcom,wf-play-rate-us = <20000>;
-		};
-		wf_7 {
-			qcom,effect-id = <7>;
-			qcom,wf-vmax-mv = <3600>;
-			qcom,wf-pattern = [3e 3e];
-			qcom,wf-brake-pattern = [02 01 00 00];
-			qcom,wf-play-rate-us = <20000>;
-		};
-		wf_8 {
-			qcom,effect-id = <8>;
-			qcom,wf-vmax-mv = <3600>;
-			qcom,wf-pattern = [3e 3e];
-			qcom,wf-brake-pattern = [02 01 00 00];
-			qcom,wf-play-rate-us = <20000>;
-		};
-		wf_9 {
-			qcom,effect-id = <9>;
-			qcom,wf-vmax-mv = <3600>;
-			qcom,wf-pattern = [3e 3e];
-			qcom,wf-brake-pattern = [02 01 00 00];
-			qcom,wf-play-rate-us = <20000>;
-		};
 	};
 };
 

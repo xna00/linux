@@ -12,6 +12,7 @@ maintainers:
 properties:
   compatible:
     oneOf:
+      - const: awinic,aw8697
       - const: awinic,aw86927
       - items:
           - enum:

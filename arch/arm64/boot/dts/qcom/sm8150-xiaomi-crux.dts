@@ -27,6 +27,13 @@
 	model = "Xiaomi Mi 9 Pro 5G (crux)";
 	compatible = "xiaomi,crux", "qcom,sm8150";
 	chassis-type = "handset";
+	/* [crux] ABL 用 msm-id/board-id 匹配 boot.img 里附带的 base dtb；
+	 * 本机是 SD855+（SM8150P，0x169），原厂 base dtb 同时带 SM8150(0x153)
+	 * 与 SM8150P(0x169) 的 v1/v2，这里全部列出以覆盖所有匹配组合 */
+	qcom,msm-id = <0x169 0x10000>, <0x153 0x20000>, <0x169 0x20000>, <0x153 0x10000>;
+	qcom,board-id = <0 0>; /* 与原厂 base dtb 一致（dtbo 才是 0x2b 0x01） */
+	qcom,msm-name = "SM8150 V2";
+	qcom,pmic-name = "PM8150";
 
 	aliases {
 		serial0 = &uart2;
@@ -693,7 +700,9 @@
 		};
 
 		vreg_l10a_2p5: ldo10 {
-			regulator-min-microvolt = <2504000>;
+			/* [crux] 原理图 VREG_L10A_2P95，UFS VCC 必须 2.96V；
+			 * 原来 min=2504000 会让 regulator 默认输出 2.504V，UFS link startup 失败 */
+			regulator-min-microvolt = <2960000>;
 			regulator-max-microvolt = <2960000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
@@ -717,6 +726,12 @@
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
+		/*
+		 * [crux 2026-12-30] L13A 曾被误判为 TCS3701 的 sensor_vdd（gts6l 的
+		 * VEML3328 经验）；实际解析 slpi.mbn 的 pmic-client 表得到
+		 * sensor_vdd=PM8150L L7C(ldoc7)、sensor_vddio=PM8150L L8C(ldoc8)，
+		 * 所以这里恢复 stock 状态，不在 L13A 上加 always-on。
+		 */
 		vreg_l13a_2p7: ldo13 {
 			regulator-min-microvolt = <2704000>;
 			regulator-max-microvolt = <2704000>;
@@ -831,16 +846,25 @@
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
+		/*
+		 * [crux 2026-12-30] SLPI pmic-client 映射（解析 slpi.mbn）：
+		 *   sensor_vdd   = PM8150L L7C (ldoc7, 2.856V)
+		 *   sensor_vddio = PM8150L L8C (ldoc8, 1.8V)
+		 * TCS3701/VL53L1 需要这两路 rail；accel/gyro/mag 只用 sensor_vddio。
+		 * 保持 stock 电压，加 always-on 让 AP 也投使能票（v2x 验证）。
+		 */
 		vreg_l7c_3p0: ldo7 {
 			regulator-min-microvolt = <2856000>;
 			regulator-max-microvolt = <3104000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-always-on;
 		};
 
 		vreg_l8c_1p8: ldo8 {
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-always-on;
 		};
 
 		vreg_l9c_2p9: ldo9 {
@@ -1023,8 +1047,10 @@
 	 * 名单来源：我们 6.17 树里已验证过的死区集合（sm8150_reserved_gpios 同名单）。
 	 * 注意：7.3 上游 ngpios=176，行 175 是 UFS_RESET（本板 reset-gpios 用它），
 	 * 不能保留，故不含 175。
+	 * 2026-12-29：gpio94 实测可正常读写（pinctrl debugfs 与 ioremap 均通过），
+	 * 超广 IMX481 的 VANA 使能脚需要它，故把 <90 5> 改为 <90 4>（仅保留 90..93）。
 	 */
-	gpio-reserved-ranges = <0 6>, <83 6>, <90 5>, <96 2>, <124 1>, <126 4>, <170 5>;
+	gpio-reserved-ranges = <0 6>, <83 6>, <90 4>, <96 2>, <124 1>, <126 4>, <170 5>;
 		quat_mi2s_active: quat_mi2s_active {
 			mux {
 				pins = "gpio137", "gpio138";
@@ -2347,5 +2373,460 @@
 			pmsg-size = <0>;
 			ecc-size = <0x40>;
 		};
+	};
+};
+
+/*
+ * [crux 2026-12-28] 摄像头（先做主摄 IMX586：csiphy1 / cci0 master1）。
+ * 接线来自原厂 crux-camera.dtsi：
+ *   mclk1=gpio14, reset=gpio30, vdig 开关=gpio59,
+ *   vio=camera_viodd_ldo(gpio132, 1.8V), vana=pm8150_s5(2.0V),
+ *   vdig 输入=pm8150_l17(2.856V)。
+ */
+/ {
+	camera_viodd_ldo: regulator-camera-vio {
+		compatible = "regulator-fixed";
+		regulator-name = "camera_viodd_ldo";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-enable-ramp-delay = <135>;
+		gpio = <&tlmm 132 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		vin-supply = <&vreg_s4a_1p8>;
+	};
+
+	/* gpio59 是模组上 vdig LDO 的使能脚（输入来自 pm8150_l17） */
+	camera_main_dvdd: regulator-camera-main-dvdd {
+		compatible = "regulator-fixed";
+		regulator-name = "camera_main_dvdd";
+		regulator-min-microvolt = <1100000>;
+		regulator-max-microvolt = <1100000>;
+		regulator-enable-ramp-delay = <135>;
+		gpio = <&tlmm 59 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		vin-supply = <&vreg_l17a_3p0>;
+	};
+
+	/* gpio24 是主摄 VCM 2.8V 供电 LDO 使能脚（输入来自 pm8150l_bob） */
+	camera_main_vaf: regulator-camera-main-vaf {
+		compatible = "regulator-fixed";
+		regulator-name = "camera_main_vaf";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		regulator-enable-ramp-delay = <135>;
+		gpio = <&tlmm 24 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		vin-supply = <&vreg_bob>;
+	};
+
+	/* [crux 2026-12-29] 长焦 S5K3M5（csiphy3 / cci1 master1 / MCLK3）
+	 * gpio29 是 vana 使能（输入来自 pm8150l_bob，stock 为 3.008V 档），
+	 * gpio152 是长焦/前置 actuator 2.8V LDO 使能。
+	 * vddd 由 pm8150_l17 经模组内部 LDO 产生（stock 无单独使能脚）。
+	 */
+	camera_tele_vana: regulator-camera-tele-vana {
+		compatible = "regulator-fixed";
+		regulator-name = "camera_tele_vana";
+		regulator-min-microvolt = <3008000>;
+		regulator-max-microvolt = <3008000>;
+		regulator-enable-ramp-delay = <135>;
+		gpio = <&tlmm 29 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		vin-supply = <&vreg_bob>;
+	};
+
+	camera_tele_vddd: regulator-camera-tele-vddd {
+		compatible = "regulator-fixed";
+		regulator-name = "camera_tele_vddd";
+		regulator-min-microvolt = <1056000>;
+		regulator-max-microvolt = <1056000>;
+		regulator-enable-ramp-delay = <135>;
+		vin-supply = <&vreg_l17a_3p0>;
+	};
+
+	camera_tele_vaf: regulator-camera-tele-vaf {
+		compatible = "regulator-fixed";
+		regulator-name = "camera_tele_vaf";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		regulator-enable-ramp-delay = <135>;
+		gpio = <&tlmm 152 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		vin-supply = <&vreg_bob>;
+	};
+
+	/* [crux 2026-12-29] 超广 IMX481（csiphy0 / cci0 master0 / MCLK0）
+	 * stock 用 tlmm gpio94 控制 vana 使能（输入来自 pm8150l_bob，3.008V）。
+	 * 实测 gpio94 寄存器可正常访问，故把使能脚直接建模到 fixed regulator；
+	 * gpio-reserved-ranges 中 90..93 仍保留，仅放出 94。
+	 * vdig 直接由 pm8150_l17 供电（stock 无单独使能脚）。
+	 */
+	camera_ultra_vana: regulator-camera-ultra-vana {
+		compatible = "regulator-fixed";
+		regulator-name = "camera_ultra_vana";
+		regulator-min-microvolt = <3008000>;
+		regulator-max-microvolt = <3008000>;
+		regulator-enable-ramp-delay = <135>;
+		gpio = <&tlmm 94 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		vin-supply = <&vreg_bob>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_ultra_vana_default>;
+	};
+
+	/* [crux 2026-12-29] 前置 S5K3T1（csiphy2 / cci1 master1 / MCLK2）
+	 * stock 用 tlmm gpio118 控制 vana 使能（输入来自 pm8150l_bob，3.008V）。
+	 * vdig 由 pm8150_l17 供电（3.0V，stock 无单独使能脚）。
+	 */
+	camera_front_vana: regulator-camera-front-vana {
+		compatible = "regulator-fixed";
+		regulator-name = "camera_front_vana";
+		regulator-min-microvolt = <3008000>;
+		regulator-max-microvolt = <3008000>;
+		regulator-enable-ramp-delay = <135>;
+		gpio = <&tlmm 118 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		vin-supply = <&vreg_bob>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_front_vana_default>;
+	};
+};
+
+&tlmm {
+	cam_mclk1_default: cam-mclk1-default-state {
+		pins = "gpio14";
+		function = "cam_mclk";
+		drive-strength = <4>;
+		bias-disable;
+	};
+
+	cam_main_default: cam-main-default-state {
+		pins = "gpio30";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_mclk3_default: cam-mclk3-default-state {
+		pins = "gpio16";
+		function = "cam_mclk";
+		drive-strength = <4>;
+		bias-disable;
+	};
+
+	cam_tele_default: cam-tele-default-state {
+		pins = "gpio23", "gpio29";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_mclk0_default: cam-mclk0-default-state {
+		pins = "gpio13";
+		function = "cam_mclk";
+		drive-strength = <4>;
+		bias-disable;
+	};
+
+	/* 超广 reset gpio28；gpio94 (vana 使能) 见 cam_ultra_vana_default */
+	cam_ultra_default: cam-ultra-default-state {
+		pins = "gpio28";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_ultra_vana_default: cam-ultra-vana-default-state {
+		pins = "gpio94";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_mclk2_default: cam-mclk2-default-state {
+		pins = "gpio15";
+		function = "cam_mclk";
+		drive-strength = <4>;
+		bias-disable;
+	};
+
+	/* 前置 reset gpio54；gpio118 (vana 使能) 见 cam_front_vana_default */
+	cam_front_default: cam-front-default-state {
+		pins = "gpio54";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_front_vana_default: cam-front-vana-default-state {
+		pins = "gpio118";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+&camcc {
+	/* [crux] 847MHz 档需要 MMCX nominal 电压（下游 cam_cc_sm8150 v2
+	 * rate_max: VDD_NOMINAL=847MHz, VDD_HIGH=950MHz）。默认 low_svs
+	 * 下 VFE/CSID reset 偶发超时。 */
+	required-opps = <&rpmhpd_opp_nom>;
+};
+
+&camss {
+	/* CSIPHY v1.1 模拟供电按 Suman g8x 实测值：1.2V + 1.8V
+	 * （下游 crux 只用 mipi-csi-vdd=pm8150l_l3 1.2V；原 vdda-phy=0.875V/vdda-pll=1.2V 怀疑不对） */
+	vdda-phy-supply = <&vreg_l3c_1p2>;
+	vdda-pll-supply = <&vreg_l1c_1p8>;
+	status = "okay";
+
+	ports {
+		port@0 {
+			reg = <0>;
+			csiphy0_ep: endpoint {
+				bus-type = <4>; /* V4L2_FWNODE_BUS_TYPE_CSI2_DPHY */
+				clock-lanes = <4>;
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&imx481_ep>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+			csiphy1_ep: endpoint {
+				bus-type = <1>; /* V4L2_FWNODE_BUS_TYPE_CSI2_CPHY */
+				data-lanes = <0 1 2>;
+				remote-endpoint = <&imx586_ep>;
+			};
+		};
+
+		port@2 {
+			reg = <2>;
+			csiphy2_ep: endpoint {
+				bus-type = <4>; /* V4L2_FWNODE_BUS_TYPE_CSI2_DPHY */
+				clock-lanes = <4>;
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&s5k3t1_ep>;
+			};
+		};
+
+		port@3 {
+			reg = <3>;
+			csiphy3_ep: endpoint {
+				bus-type = <4>; /* V4L2_FWNODE_BUS_TYPE_CSI2_DPHY */
+				clock-lanes = <4>;
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&s5k3m5_ep>;
+			};
+		};
+	};
+};
+
+&cci0 {
+	status = "okay";
+};
+
+&cci0_i2c0 {
+	clock-frequency = <400000>;
+
+	/* 超广 IMX481：stock slot3 / 8-bit 0x34 => Linux 7-bit 0x1a / id 0x481，cci0 master0 */
+	camera@1a {
+		compatible = "sony,imx481";
+		reg = <0x1a>;
+
+		clocks = <&camcc CAM_CC_MCLK0_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK0_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		reset-gpios = <&tlmm 28 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_mclk0_default &cam_ultra_default>;
+
+		orientation = <1>; /* Back facing */
+		rotation = <90>;
+
+		vio-supply = <&camera_viodd_ldo>;
+		vana-supply = <&camera_ultra_vana>;
+		vdig-supply = <&vreg_l17a_3p0>;
+
+		port {
+			imx481_ep: endpoint {
+				bus-type = <4>; /* V4L2_FWNODE_BUS_TYPE_CSI2_DPHY */
+				data-lanes = <0 1 2 3>;
+				link-frequencies = /bits/ 64 <654075000>;
+				remote-endpoint = <&csiphy0_ep>;
+			};
+		};
+	};
+};
+
+&cci1 {
+	status = "okay";
+};
+
+&cci1_i2c1 {
+	clock-frequency = <400000>;
+
+	/* 长焦 VCM：本机 luxvisions S5K3M5 模组用 AK7374，地址 0x0c
+	 * （i2c-5 扫描确认 0x0c，和主摄 0x74 不同；供电 gpio152） */
+	vcm_tele: lens@c {
+		compatible = "asahi-kasei,ak7374";
+		reg = <0x0c>;
+		vdd-supply = <&camera_tele_vaf>;
+		vio-supply = <&camera_viodd_ldo>;
+	};
+
+	/* 长焦 S5K3M5：stock slot1 / 7-bit 0x10（stock 日志 0x20 是 8-bit）/ id 0x30d5，cci1 master1 */
+	camera@10 {
+		compatible = "samsung,s5k3m5";
+		reg = <0x10>;
+
+		clocks = <&camcc CAM_CC_MCLK3_CLK>;
+		clock-names = "xvclk";
+		assigned-clocks = <&camcc CAM_CC_MCLK3_CLK>;
+		assigned-clock-rates = <24000000>;
+
+		reset-gpios = <&tlmm 23 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_mclk3_default &cam_tele_default>;
+
+		orientation = <1>; /* Back facing */
+		rotation = <90>;
+
+		afvdd-supply = <&camera_tele_vaf>;
+		vdda-supply = <&camera_tele_vana>;
+		vddd-supply = <&camera_tele_vddd>;
+		vddio-supply = <&camera_viodd_ldo>;
+
+		lens-focus = <&vcm_tele>;
+
+		port {
+			s5k3m5_ep: endpoint {
+				link-frequencies = /bits/ 64 <602500000>;
+				remote-endpoint = <&csiphy3_ep>;
+			};
+		};
+	};
+
+	/* 前置 S5K3T1：stock 8-bit 0x5a => Linux 7-bit 0x2d / id 0x3141，cci1 master1 */
+	camera@2d {
+		compatible = "samsung,s5k3t1";
+		reg = <0x2d>;
+
+		clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		reset-gpios = <&tlmm 54 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_mclk2_default &cam_front_default>;
+
+		orientation = <0>; /* Front facing */
+		rotation = <270>;
+
+		vdda-supply = <&camera_front_vana>;
+		vddd-supply = <&vreg_l17a_3p0>;
+		vddio-supply = <&camera_viodd_ldo>;
+
+		port {
+			s5k3t1_ep: endpoint {
+				bus-type = <4>; /* V4L2_FWNODE_BUS_TYPE_CSI2_DPHY */
+				data-lanes = <0 1 2 3>;
+				link-frequencies = /bits/ 64 <1094400000>;
+				remote-endpoint = <&csiphy2_ep>;
+			};
+		};
+	};
+};
+
+&cci0_i2c1 {
+	/* 模组在 1MHz 下 NACK（raphael 同款，下游按 400kHz 跑） */
+	clock-frequency = <400000>;
+
+	/* 主摄 VCM：本机 luxvisions IMX586 模组用 AK7374，地址 0x74
+	 * （0x74 同时是 AK7374 内部 EEPROM 接口，AAN 代码 mask 0xE8>>1） */
+	vcm_main: lens@74 {
+		compatible = "asahi-kasei,ak7374";
+		reg = <0x74>;
+		vdd-supply = <&camera_main_vaf>;
+		vio-supply = <&camera_viodd_ldo>;
+	};
+
+	camera@1a {
+		compatible = "sony,imx586";
+		reg = <0x1a>;
+
+		clocks = <&camcc CAM_CC_MCLK1_CLK>;
+		clock-names = "xvclk";
+		assigned-clocks = <&camcc CAM_CC_MCLK1_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		reset-gpios = <&tlmm 30 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_mclk1_default &cam_main_default>;
+
+		orientation = <1>; /* Back facing */
+		rotation = <90>;
+
+		avdd-supply = <&vreg_s5a_2p0>;
+		dovdd-supply = <&camera_viodd_ldo>;
+		dvdd-supply = <&camera_main_dvdd>;
+
+		lens-focus = <&vcm_main>;
+
+		port {
+			imx586_ep: endpoint {
+				bus-type = <1>; /* V4L2_FWNODE_BUS_TYPE_CSI2_CPHY */
+				data-lanes = <0 1 2>;
+				link-frequencies = /bits/ 64 <698395833>;
+				remote-endpoint = <&csiphy1_ep>;
+			};
+		};
+	};
+};
+
+/* [crux 2026-12-29] 双色温双 LED 闪光灯走 pm8150l flash（led-controller@d300）。
+ * 通道 1/2 各接一颗；torch 300mA、flash 800mA、超时 250ms。
+ */
+&pm8150l_flash {
+	status = "okay";
+
+	led@1 {
+		led-sources = <1>;
+		led-max-microamp = <300000>;
+		flash-max-microamp = <800000>;
+		flash-max-timeout-us = <250000>;
+	};
+
+	led@2 {
+		led-sources = <2>;
+		led-max-microamp = <300000>;
+		flash-max-microamp = <800000>;
+		flash-max-timeout-us = <250000>;
+	};
+};
+
+/* [crux 2026-12-30] 红外发射头：原厂 irled@0（qupv3_se1_spi / SPI1）。
+ * 主线驱动 ir-spi-led（drivers/media/rc/ir-spi.c），需要 irda_regulator；
+ * 原厂未标注供电 rail，用固定 always-on 提供（不影响实际电平，仅满足驱动）。
+ */
+&spi1 {
+	status = "okay";
+
+	irled@0 {
+		compatible = "ir-spi-led";
+		reg = <0>;
+		spi-max-frequency = <19200000>;
+		irda_regulator-supply = <&irled_vdd>;
+	};
+};
+
+&soc {
+	irled_vdd: regulator-irled-vdd {
+		compatible = "regulator-fixed";
+		regulator-name = "irled_vdd";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-always-on;
 	};
 };

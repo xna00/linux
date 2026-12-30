@@ -22,6 +22,7 @@
 #define CHGR_BASE			0x1000
 #define DCDC_BASE			0x1100	/* 原厂 smb5-reg.h：0x1300 是 USBIN */
 #define USBIN_BASE			0x1300
+#define DCIN_BASE			0x1400	/* 无线充 rx1619 输出接到这里 */
 #define MISC_BASE			0x1600
 
 /* CHGR 外设 */
@@ -52,7 +53,9 @@
 #define POWER_PATH_STATUS_REG		(DCDC_BASE + 0x0B)
 #define VALID_INPUT_POWER_SOURCE_STS_BIT BIT(0)
 #define POWER_PATH_MASK			GENMASK(2, 1)
+#define USE_DCIN_BIT			BIT(3)
 #define USE_USBIN_BIT			BIT(4)
+#define DCIN_SUSPEND_STS_BIT		BIT(5)
 #define USBIN_SUSPEND_STS_BIT		BIT(6)
 #define DCDC_ENG_SDCDC_CFG5_REG		(DCDC_BASE + 0xC4)
 #define ENG_SDCDC_BAT_HPWR_MASK		GENMASK(7, 6)
@@ -91,6 +94,29 @@
 #define QC_9V_BIT			BIT(1)
 #define QC_12V_BIT			BIT(2)
 
+/*
+ * DCIN 外设（0x1400）：PM8150B 的无线/DC 输入。
+ * 注意：上游 qcom_smbx DCIN 补丁里的 DCIN_CURRENT_LIMIT_CFG(0x470)/
+ * DCIN_AICL_*(0x480/0x481)/WI_PWR_OPTIONS(0x495) 是 SMB2/PMI8998 的；
+ * PM8150B (SMB5) 实测这些地址写入无效（读回恒 0）。vendor smb5 驱动用：
+ *   DCDC_CFG_REF_MAX_PSNS_REG (0x118C) 设 DCIN 限流（PSNS 参考电压编码），
+ *   DCIN_LOAD_CFG_REG (0x1465) bit5 关闭 DC input missing poller，
+ *   DCIN_CMD_IL_REG (0x1440) bit0 挂起 DCIN。
+ */
+#define DCIN_INT_RT_STS_REG		(DCIN_BASE + 0x10)
+#define DCIN_PLUGIN_RT_STS_BIT		BIT(4)
+#define DCIN_CMD_IL_REG			(DCIN_BASE + 0x40)
+#define DCIN_SUSPEND_BIT		BIT(0)
+#define DCIN_LOAD_CFG_REG		(DCIN_BASE + 0x65)
+#define INPUT_MISS_POLL_EN_BIT		BIT(5)
+#define DCDC_CFG_REF_MAX_PSNS_REG	(DCDC_BASE + 0x8C)
+/* vendor smb5-lib.h: PSNS 电流/电压换算与步进 */
+#define PSNS_CURRENT_SAMPLE_RATE	1053
+#define PSNS_CURRENT_SAMPLE_RESIS	392
+#define PSNS_STEP_UV			40000
+#define CRUX_DCIN_ICL_DEFAULT_UA	700000	/* 5V 基础无线档 -> code 6 */
+#define CRUX_DCIN_ICL_MAX_UA		3000000
+
 /* MISC 外设（0x1600） */
 #define TEMP_RANGE_STATUS_REG		(MISC_BASE + 0x06)
 #define MISC_THERMREG_SRC_CFG_REG		(MISC_BASE + 0x70)
@@ -115,6 +141,8 @@ enum {
 	FULLON_CHARGE,
 	TAPER_CHARGE,
 	TERMINATE_CHARGE,
+	PAUSE_CHARGE,		/* 6: FCC=0 / JEITA / USB 挂起 / 输入 UV-OV */
+	DISABLE_CHARGE,		/* 7: 充电被禁用 */
 };
 
 /* ------------------------------------------------- 参数表（学原厂的参数化） */
@@ -154,6 +182,14 @@ static const struct smb_param crux_icl = {
 	.min_u	= 0,
 	.max_u	= 5000000,
 	.step_u	= 50000,
+};
+
+static const struct smb_param crux_dc_icl = {
+	.name	= "dc input current limit",
+	.reg	= DCDC_CFG_REF_MAX_PSNS_REG,
+	.min_u	= 0,
+	.max_u	= CRUX_DCIN_ICL_MAX_UA,
+	.step_u	= 0,	/* 特殊编码，走 crux_dc_icl_read/write */
 };
 
 /* 正常温区快充档；过冷/过热时由软件 JEITA 降到安全档或停充 */
@@ -219,8 +255,56 @@ static int crux_param_read(struct crux_smb5 *chg, const struct smb_param *p, u32
 	return 0;
 }
 
+/*
+ * PM8150B 的 DCIN 限流寄存器 DCDC_CFG_REF_MAX_PSNS_REG 是 PSNS 参考电压，
+ * 40mV/LSB，换算关系与 vendor 一致：
+ *   Vpsns(uV) = (I(uA) / 1053) * 392
+ *   code      = Vpsns / 40000
+ *   I(uA)     = code * 40000 * 1053 / 392
+ */
+static int crux_dc_icl_write(struct crux_smb5 *chg, u32 ua)
+{
+	u32 vpsns, code;
+
+	if (ua > CRUX_DCIN_ICL_MAX_UA)
+		return -ERANGE;
+	vpsns = (ua / PSNS_CURRENT_SAMPLE_RATE) * PSNS_CURRENT_SAMPLE_RESIS;
+	code = vpsns / PSNS_STEP_UV;
+	code = min_t(u32, code, 0xffu);
+	if (regmap_write(chg->regmap, DCDC_CFG_REF_MAX_PSNS_REG, code))
+		return -EIO;
+	return 0;
+}
+
+static int crux_dc_icl_read(struct crux_smb5 *chg, u32 *ua)
+{
+	unsigned int v;
+
+	if (regmap_read(chg->regmap, DCDC_CFG_REF_MAX_PSNS_REG, &v))
+		return -EIO;
+	*ua = (u32)((u64)v * PSNS_STEP_UV * PSNS_CURRENT_SAMPLE_RATE /
+		    PSNS_CURRENT_SAMPLE_RESIS);
+	return 0;
+}
+
+static int crux_icl_read(struct crux_smb5 *chg, const struct smb_param *p,
+			 u32 *ua)
+{
+	if (p == &crux_dc_icl)
+		return crux_dc_icl_read(chg, ua);
+	return crux_param_read(chg, p, ua);
+}
+
+static int crux_icl_write(struct crux_smb5 *chg, const struct smb_param *p,
+			  u32 ua)
+{
+	if (p == &crux_dc_icl)
+		return crux_dc_icl_write(chg, ua);
+	return crux_param_write(chg, p, ua);
+}
+
 /* ------------------------------------------------------------ 状态读取 */
-static bool crux_input_online(struct crux_smb5 *chg)
+static bool crux_usb_online(struct crux_smb5 *chg)
 {
 	unsigned int v;
 
@@ -229,15 +313,43 @@ static bool crux_input_online(struct crux_smb5 *chg)
 	    (v & USBIN_PLUGIN_RT_STS_BIT))
 		return true;
 
-	/* POWER_PATH_STATUS 位于 0x110b */
 	if (!regmap_read(chg->regmap, POWER_PATH_STATUS_REG, &v))
-		return !!(v & VALID_INPUT_POWER_SOURCE_STS_BIT);
+		return (v & VALID_INPUT_POWER_SOURCE_STS_BIT) &&
+		       (v & USE_USBIN_BIT);
 
 	return false;
 }
 
-/* 供电是否真的从 USB 走（USE_USBIN + 未 suspend），用于判断"是否在吃电池" */
-static bool crux_usb_powering_system(struct crux_smb5 *chg)
+static bool crux_dcin_online(struct crux_smb5 *chg)
+{
+	unsigned int v;
+
+	if (!regmap_read(chg->regmap, DCIN_INT_RT_STS_REG, &v) &&
+	    (v & DCIN_PLUGIN_RT_STS_BIT))
+		return true;
+
+	if (!regmap_read(chg->regmap, POWER_PATH_STATUS_REG, &v))
+		return (v & VALID_INPUT_POWER_SOURCE_STS_BIT) &&
+		       (v & USE_DCIN_BIT);
+
+	return false;
+}
+
+static bool crux_input_online(struct crux_smb5 *chg)
+{
+	return crux_usb_online(chg) || crux_dcin_online(chg);
+}
+
+/* 当前生效的输入限流参数：只有 DCIN 在线时走 DCIN，否则走 USBIN */
+static const struct smb_param *crux_active_icl(struct crux_smb5 *chg)
+{
+	if (!crux_usb_online(chg) && crux_dcin_online(chg))
+		return &crux_dc_icl;
+	return &crux_icl;
+}
+
+/* 供电是否真的从输入走（USE_USBIN/USE_DCIN + 未 suspend），用于判断"是否在吃电池" */
+static bool crux_input_powering_system(struct crux_smb5 *chg)
 {
 	unsigned int v;
 	int path;
@@ -248,8 +360,8 @@ static bool crux_usb_powering_system(struct crux_smb5 *chg)
 	path = FIELD_GET(POWER_PATH_MASK, v);
 
 	return (v & VALID_INPUT_POWER_SOURCE_STS_BIT) &&
-	       (v & USE_USBIN_BIT) &&
-	       !(v & USBIN_SUSPEND_STS_BIT) &&
+	       (((v & USE_USBIN_BIT) && !(v & USBIN_SUSPEND_STS_BIT)) ||
+		((v & USE_DCIN_BIT) && !(v & DCIN_SUSPEND_STS_BIT))) &&
 	       (path != 0);
 }
 
@@ -280,6 +392,9 @@ static int crux_charger_status(struct crux_smb5 *chg)
 		return POWER_SUPPLY_STATUS_CHARGING;
 	case TERMINATE_CHARGE:
 		return POWER_SUPPLY_STATUS_FULL;
+	case PAUSE_CHARGE:
+	case DISABLE_CHARGE:
+		return POWER_SUPPLY_STATUS_NOT_CHARGING;
 	default:
 		return POWER_SUPPLY_STATUS_UNKNOWN;
 	}
@@ -342,19 +457,25 @@ static int crux_smb5_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
 		val->intval = chg->fv_uv;
 		break;
-	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
-		if (!crux_param_read(chg, &crux_icl, &u32v))
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT: {
+		const struct smb_param *p = crux_active_icl(chg);
+
+		if (!crux_icl_read(chg, p, &u32v))
 			val->intval = u32v;
 		else
 			val->intval = -1;
 		break;
+	}
 	/* 供给方视角的"真实输入电流上限"（AICL 收缩后的值） */
-	case POWER_SUPPLY_PROP_CURRENT_MAX:
-		if (!crux_param_read(chg, &crux_icl, &u32v))
+	case POWER_SUPPLY_PROP_CURRENT_MAX: {
+		const struct smb_param *p = crux_active_icl(chg);
+
+		if (!crux_icl_read(chg, p, &u32v))
 			val->intval = u32v;
 		else
 			val->intval = -1;
 		break;
+	}
 	case POWER_SUPPLY_PROP_MANUFACTURER: {
 		static char *m = "Qualcomm";
 
@@ -401,12 +522,15 @@ static int crux_smb5_set_property(struct power_supply *psy,
 			dev_info(chg->dev, "%s -> %u uV\n",
 				 crux_fv.name, chg->fv_uv);
 		return rc;
-	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
-		rc = crux_param_write(chg, &crux_icl, val->intval);
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT: {
+		const struct smb_param *p = crux_active_icl(chg);
+
+		rc = crux_icl_write(chg, p, val->intval);
 		if (!rc)
 			dev_info(chg->dev, "%s -> %d uA\n",
-				 crux_icl.name, val->intval);
+				 p->name, val->intval);
 		return rc;
+	}
 	default:
 		return -EINVAL;
 	}
@@ -612,10 +736,15 @@ static int crux_get_vbus_uv(struct crux_smb5 *chg)
 
 static void crux_update_allowance(struct crux_smb5 *chg)
 {
-	int uv = crux_get_vbus_uv(chg);
+	int uv;
 	unsigned int cur = 0;
 	u8 want;
 
+	/* 只有 USBIN 在线时才需要和 tcpm/适配器协商电压档 */
+	if (!crux_usb_online(chg))
+		return;
+
+	uv = crux_get_vbus_uv(chg);
 	if (uv < 0)
 		return;
 
@@ -652,6 +781,49 @@ static void crux_update_allowance(struct crux_smb5 *chg)
 #define CRUX_ICL_MIN_UA		1200000u	/* 低于此值撑不住系统负载 */
 #define CRUX_ICL_5V_UA		1200000u	/* 拿不到源能力时的兜底 */
 
+/*
+ * [crux 2026-12-28] 弱 5V 源（主机 USB SDP 等）的输入限流：
+ * 如果固定按兜底 1.2A 去拉，主机 USB 口（BC1.2 上限 500mA）的 VBUS 会
+ * 掉电塌陷，SMB5 在 FULLON(3)/PAUSE(6) 之间打嗝，电池净放电（实测插电脑
+ * 息屏也 -0.25A、亮屏 -0.38A）。启用 AICL 让 PMIC 自动收缩实际输入电流
+ * 后，实测主机 USB 稳定 Charging、电池 +0.23~0.27A。
+ * DCP/CDP/QC 等强源保持原行为（AICL 关闭）；PD 合同建立后也关闭 AICL
+ * （12V/PD 下 AICL 会误把限流收缩到 0）。
+ */
+static bool crux_apsd_needs_aicl(struct crux_smb5 *chg)
+{
+	unsigned int apsd = 0;
+
+	if (regmap_read(chg->regmap, USBIN_BASE + 0x08, &apsd))
+		return true;	/* 读不到就保守启用 */
+
+	/* APSD_RESULT: bit2 CDP, bit3 DCP, bit5 QC2.0, bit6 QC3.0（强源） */
+	if (apsd & (BIT(2) | BIT(3) | BIT(5) | BIT(6)))
+		return false;
+
+	return true;
+}
+
+static void crux_set_aicl(struct crux_smb5 *chg, bool en)
+{
+	unsigned int v;
+	int rc;
+
+	if (regmap_read(chg->regmap, USBIN_AICL_OPTIONS_CFG_REG, &v))
+		return;
+	if (!!(v & USBIN_AICL_EN_BIT) == en)
+		return;
+
+	rc = regmap_update_bits(chg->regmap, USBIN_AICL_OPTIONS_CFG_REG,
+				USBIN_AICL_EN_BIT, en ? USBIN_AICL_EN_BIT : 0);
+	if (rc)
+		dev_err(chg->dev, "aicl %s failed\n", en ? "enable" : "disable");
+	else
+		dev_info(chg->dev, "aicl: %s\n",
+			 en ? "enabled (weak 5V source, auto input limit)"
+			    : "disabled (strong source / PD)");
+}
+
 static void crux_pd_icl_sync(struct crux_smb5 *chg)
 {
 	static const char *const names[] = {
@@ -661,9 +833,11 @@ static void crux_pd_icl_sync(struct crux_smb5 *chg)
 	union power_supply_propval pc = {0, };
 	struct power_supply *psy;
 	u32 want = 0;
+	bool pd = false;
 	int i, rc;
 
-	if (!crux_input_online(chg)) {
+	/* 仅 DCIN（无线）在线时不能用 USB PD/APSD 的 ICL 覆盖 */
+	if (!crux_usb_online(chg)) {
 		chg->pd_icl_ua = 0;
 		return;
 	}
@@ -679,12 +853,14 @@ static void crux_pd_icl_sync(struct crux_smb5 *chg)
 		power_supply_put(psy);
 		if (!rc && pc.intval > 0) {
 			want = pc.intval;
+			pd = true;
 			break;
 		}
 	}
 
 	if (!want)
 		want = CRUX_ICL_5V_UA;
+	crux_set_aicl(chg, !pd && crux_apsd_needs_aicl(chg));
 	if (want > CRUX_ICL_MAX_UA)
 		want = CRUX_ICL_MAX_UA;
 	if (want < CRUX_ICL_MIN_UA)
@@ -800,9 +976,10 @@ static void crux_smb5_poll(struct work_struct *work)
 
 	if (online != chg->last_online || status != chg->last_status) {
 		dev_info(chg->dev,
-			 "state change: online %d->%d, status %d->%d, usb_powering=%d\n",
+			 "state change: online %d->%d, status %d->%d, usb=%d dcin=%d powering=%d\n",
 			 chg->last_online, online, chg->last_status, status,
-			 crux_usb_powering_system(chg));
+			 crux_usb_online(chg), crux_dcin_online(chg),
+			 crux_input_powering_system(chg));
 		chg->last_online = online;
 		chg->last_status = status;
 		power_supply_changed(chg->psy);
@@ -1030,9 +1207,10 @@ static ssize_t input_current_limit_show(struct device *dev,
 					char *buf)
 {
 	struct crux_smb5 *chg = dev_get_drvdata(dev);
+	const struct smb_param *p = crux_active_icl(chg);
 	u32 v;
 
-	if (crux_param_read(chg, &crux_icl, &v))
+	if (crux_icl_read(chg, p, &v))
 		return -EIO;
 	return sysfs_emit(buf, "%u\n", v / 1000);
 }
@@ -1042,20 +1220,21 @@ static ssize_t input_current_limit_store(struct device *dev,
 					 const char *buf, size_t count)
 {
 	struct crux_smb5 *chg = dev_get_drvdata(dev);
-	u32 ma;
+	const struct smb_param *p = crux_active_icl(chg);
+	u32 ma, max_ma = min_t(u32, p->max_u / 1000, 3000);
 	int rc;
 
 	rc = kstrtou32(buf, 10, &ma);
 	if (rc)
 		return rc;
-	if (ma < 100 || ma > 3000)
+	if (ma < 100 || ma > max_ma)
 		return -ERANGE;
 
-	rc = crux_param_write(chg, &crux_icl, ma * 1000);
+	rc = crux_icl_write(chg, p, ma * 1000);
 	if (rc)
 		return rc;
 
-	dev_info(chg->dev, "icl -> %u mA\n", ma);
+	dev_info(chg->dev, "%s -> %u mA\n", p->name, ma);
 	return count;
 }
 static DEVICE_ATTR_RW(input_current_limit);
@@ -1099,6 +1278,34 @@ static DEVICE_ATTR_RW(aicl);
 
 
 
+
+/*
+ * DCIN 初始化（无线充 rx1619 输出接 DCIN），对应 vendor smb5_init_dc_peripheral：
+ *   1) 关闭 DC input missing poller（DCIN_LOAD_CFG bit5）；
+ *   2) 通过 DCDC_CFG_REF_MAX_PSNS_REG 设初始 DCIN 限流 700mA（code 6）。
+ */
+static void crux_dcin_init(struct crux_smb5 *chg)
+{
+	unsigned int il = 0, load = 0;
+	u32 ua = 0;
+	int rc;
+
+	rc = regmap_update_bits(chg->regmap, DCIN_LOAD_CFG_REG,
+				INPUT_MISS_POLL_EN_BIT, 0);
+	if (rc)
+		dev_warn(chg->dev, "dcin: load_cfg write failed\n");
+
+	rc = crux_dc_icl_write(chg, CRUX_DCIN_ICL_DEFAULT_UA);
+	if (rc)
+		dev_warn(chg->dev, "dcin: current limit write failed\n");
+
+	regmap_read(chg->regmap, DCDC_CFG_REF_MAX_PSNS_REG, &il);
+	regmap_read(chg->regmap, DCIN_LOAD_CFG_REG, &load);
+	crux_dc_icl_read(chg, &ua);
+	dev_info(chg->dev,
+		 "dcin: init psns=0x%02x (%u mA) load=0x%02x\n",
+		 il, ua / 1000, load);
+}
 
 /* probe 时下发充电安全策略 */
 static void crux_apply_policy(struct crux_smb5 *chg)
@@ -1155,6 +1362,9 @@ static void crux_apply_policy(struct crux_smb5 *chg)
 	/* 配置改完后立刻重跑一次 APSD：PMIC 才知道按新配置重新协商电压 */
 	regmap_update_bits(chg->regmap, CMD_APSD_REG, APSD_RERUN_BIT,
 			   APSD_RERUN_BIT);
+
+	/* 8) DCIN（无线充）输入初始化 */
+	crux_dcin_init(chg);
 
 	/* 回读确认 */
 	crux_param_read(chg, &crux_fcc, &fcc);
@@ -1213,9 +1423,10 @@ static int crux_smb5_probe(struct platform_device *pdev)
 
 	if (!regmap_read(chg->regmap, POWER_PATH_STATUS_REG, &v))
 		dev_info(&pdev->dev,
-			 "power_path: 0x%02x (valid_src=%d use_usbin=%d susp=%d path=%d)\n",
+			 "power_path: 0x%02x (valid_src=%d use_usbin=%d usbin_susp=%d use_dcin=%d dcin_susp=%d path=%d)\n",
 			 v, !!(v & VALID_INPUT_POWER_SOURCE_STS_BIT),
 			 !!(v & USE_USBIN_BIT), !!(v & USBIN_SUSPEND_STS_BIT),
+			 !!(v & USE_DCIN_BIT), !!(v & DCIN_SUSPEND_STS_BIT),
 			 (int)FIELD_GET(POWER_PATH_MASK, v));
 
 	dev_info(&pdev->dev, "registered crux-charger: online=%d status=%d\n",

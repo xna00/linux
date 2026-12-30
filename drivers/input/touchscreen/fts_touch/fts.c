@@ -4349,7 +4349,10 @@ static int fts_fw_update(struct fts_ts_info *info)
 
 	/* C: enforce a true cold power cycle before the first init/sensing */
 	if (!info->cold_boot_done) {
-		fts_cold_boot_hw_reset(info);
+		if (!info->board->disable_cold_reset)
+			fts_cold_boot_hw_reset(info);
+		else
+			pr_info("[FTS] cold_boot_hw_reset skipped by DT\n");
 		info->cold_boot_done = true;
 	}
 
@@ -4599,6 +4602,11 @@ static int fts_interrupt_install(struct fts_ts_info *info)
 {
 	int i, error = 0;
 
+	/* [crux 2026-12-28] idempotent: recovery/resume may call this again
+	 * after an earlier failed retry left the IRQ unregistered. */
+	if (info->irq_installed)
+		return OK;
+
 	info->event_dispatch_table = kzalloc(sizeof(event_dispatch_handler_t) *
 					     NUM_EVT_ID, GFP_KERNEL);
 
@@ -4639,6 +4647,9 @@ static int fts_interrupt_install(struct fts_ts_info *info)
 		pr_err("Request irq failed\n");
 		kfree(info->event_dispatch_table);
 		info->event_dispatch_table = NULL;
+		info->irq_installed = false;
+	} else {
+		info->irq_installed = true;
 	}
 
 	return error;
@@ -4650,12 +4661,19 @@ static int fts_interrupt_install(struct fts_ts_info *info)
   */
 static void fts_interrupt_uninstall(struct fts_ts_info *info)
 {
+	if (!info->irq_installed) {
+		kfree(info->event_dispatch_table);
+		info->event_dispatch_table = NULL;
+		return;
+	}
+
 	fts_enableInterrupt(false);
 
 	kfree(info->event_dispatch_table);
 	info->event_dispatch_table = NULL;
 
 	free_irq(info->client->irq, info);
+	info->irq_installed = false;
 }
 
 /**@}*/
@@ -4842,7 +4860,8 @@ static int fts_mode_handler(struct fts_ts_info *info, int force)
 	u8 settings[4] = { 0 };
 
 	/* disable irq wake because resuming from gesture mode */
-	if (IS_POWER_MODE(info->mode, SCAN_MODE_LOW_POWER) &&
+	if (info->irq_installed &&
+	    IS_POWER_MODE(info->mode, SCAN_MODE_LOW_POWER) &&
 	    (info->resume_bit == 1))
 		disable_irq_wake(info->client->irq);
 
@@ -5065,6 +5084,17 @@ static void fts_resume_work(struct work_struct *work)
 	/* heatmap must be enabled after every chip reset (fts_system_reset) */
 	heatmap_enable();
 #endif
+
+	/* [crux 2026-12-28] A failed cold recovery frees the IRQ and returns
+	 * before fts_init_sensing() re-registers it.  Re-install here so a
+	 * later screen-on actually gets touch interrupts back.
+	 */
+	if (!info->irq_installed) {
+		int ret = fts_interrupt_install(info);
+
+		if (ret)
+			pr_err("resume: reinstall IRQ failed (%d)\n", ret);
+	}
 
 	fts_enableInterrupt(true);
 
@@ -5723,6 +5753,9 @@ static int parse_dt(struct device *dev, struct fts_hw_platform_data *bdata)
 		bdata->auto_fw_update = false;
 		pr_info("Automatic firmware update disabled\n");
 	}
+	bdata->disable_cold_reset = of_property_read_bool(np, "st,disable-cold-reset");
+	if (bdata->disable_cold_reset)
+		pr_info("Cold boot power cycle disabled\n");
 #ifdef CONFIG_TOUCHSCREEN_HEATMAP
 	bdata->heatmap_mode_full_init = false;
 	if (of_property_read_bool(np, "st,heatmap_mode_full")) {
@@ -6367,7 +6400,7 @@ static void fts_park_for_shutdown(struct fts_ts_info *info, unsigned int src_bit
 	cancel_delayed_work_sync(&info->health_work);
 	cancel_delayed_work_sync(&info->auto_recover_work);
 
-	if (info->client)
+	if (info->client && info->irq_installed)
 		disable_irq_nosync(info->client->irq);
 
 	/* Sense OFF and release whatever slots are still held. */

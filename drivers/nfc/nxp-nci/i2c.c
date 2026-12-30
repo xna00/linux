@@ -52,6 +52,11 @@ static int nxp_nci_i2c_set_mode(void *phy_id,
 	gpiod_set_value_cansleep(phy->gpiod_en, (mode != NXP_NCI_MODE_COLD) ? 1 : 0);
 	usleep_range(10000, 15000);
 
+	dev_info(&phy->i2c_dev->dev,
+		 "crux-nfc: set_mode %d (en=%d fw=%d)\n", mode,
+		 gpiod_get_value_cansleep(phy->gpiod_en),
+		 gpiod_get_value_cansleep(phy->gpiod_fw));
+
 	if (mode == NXP_NCI_MODE_COLD)
 		phy->hard_fault = 0;
 
@@ -211,6 +216,8 @@ static irqreturn_t nxp_nci_i2c_irq_thread_fn(int irq, void *phy_id)
 
 	mutex_lock(&info->info_lock);
 
+	dev_info(&client->dev, "crux-nfc: IRQ fired, mode=%d\n", info->mode);
+
 	if (phy->hard_fault != 0)
 		goto exit_irq_handled;
 
@@ -227,9 +234,19 @@ static irqreturn_t nxp_nci_i2c_irq_thread_fn(int irq, void *phy_id)
 	}
 
 	if (r == -EREMOTEIO) {
-		phy->hard_fault = r;
-		if (info->mode == NXP_NCI_MODE_FW)
-			nxp_nci_fw_recv_frame(phy->ndev, NULL);
+		/*
+		 * COLD 模式（芯片未上电）下 IRQ 是伪信号（gpio47 上拉、
+		 * 边沿触发），不应视为硬件故障；只有 NCI/FW 模式下芯片
+		 * 应响应却读不到数据才置 hard_fault。
+		 */
+		if (info->mode != NXP_NCI_MODE_COLD) {
+			phy->hard_fault = r;
+			if (info->mode == NXP_NCI_MODE_FW)
+				nxp_nci_fw_recv_frame(phy->ndev, NULL);
+		} else {
+			dev_info(&client->dev,
+				 "crux-nfc: IRQ in cold mode, ignoring\n");
+		}
 	}
 	if (r == -ENXIO) {
 		/*
@@ -243,6 +260,13 @@ static irqreturn_t nxp_nci_i2c_irq_thread_fn(int irq, void *phy_id)
 		nfc_err(&client->dev, "Read failed with error %d\n", r);
 		goto exit_irq_handled;
 	}
+
+	dev_info(&client->dev, "crux-nfc: IRQ read ok len=%u mode=%d\n",
+		 skb->len, info->mode);
+	if (skb->len)
+		print_hex_dump(KERN_INFO, "crux-nfc frame: ",
+			       DUMP_PREFIX_OFFSET, 16, 1,
+			       skb->data, skb->len, true);
 
 	switch (info->mode) {
 	case NXP_NCI_MODE_NCI:
@@ -336,7 +360,12 @@ static int nxp_nci_i2c_probe(struct i2c_client *client)
 	if (r < 0) {
 		nfc_err(&client->dev, "Unable to register IRQ handler\n");
 		nxp_nci_remove(phy->ndev);
+		return r;
 	}
+
+	dev_info(&client->dev,
+		 "crux-nfc: nxp-nci-i2c probed addr=0x%02x irq=%d irqflags=0x%lx\n",
+		 client->addr, client->irq, irqflags);
 
 	return r;
 }

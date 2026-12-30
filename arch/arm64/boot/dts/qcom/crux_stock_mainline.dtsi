@@ -172,7 +172,7 @@
 			};
 
 			config {
-				pins = "gpio41", "gpio48";
+				pins = "gpio36", "gpio48";
 				drive-strength = <2>; /* 2 MA */
 				bias-pull-up;
 			};
@@ -186,7 +186,7 @@
 			};
 
 			config {
-				pins = "gpio41", "gpio48";
+				pins = "gpio36", "gpio48";
 				drive-strength = <2>; /* 2 MA */
 				bias-disable;
 			};

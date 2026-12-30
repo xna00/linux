@@ -182,7 +182,17 @@ static void __csid_configure_rx(struct csid_device *csid,
 
 	val = (lane_cnt - 1) << CSI2_RX_CFG0_NUM_ACTIVE_LANES;
 	val |= phy->lane_assign << CSI2_RX_CFG0_DL0_INPUT_SEL;
-	val |= phy->csiphy_id << CSI2_RX_CFG0_PHY_NUM_SEL;
+	if (csid->testgen.enabled) {
+		/*
+		 * The internal test generator feeds the CSI2 receiver directly:
+		 * no external CSIPHY, D-PHY framing (vendor sets phy_sel = 0).
+		 */
+		val |= 0 << CSI2_RX_CFG0_PHY_NUM_SEL;
+		val |= 0 << CSI2_RX_CFG0_PHY_TYPE_SEL;
+	} else {
+		val |= phy->csiphy_id << CSI2_RX_CFG0_PHY_NUM_SEL;
+		val |= phy->is_cphy << CSI2_RX_CFG0_PHY_TYPE_SEL;
+	}
 	writel_relaxed(val, csid->base + CSID_CSI2_RX_CFG0);
 
 	val = 1 << CSI2_RX_CFG1_PACKET_ECC_CORRECTION_EN;
