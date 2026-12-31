@@ -120,6 +120,29 @@
 #define CSID_RDI_RPP_LINE_DROP_PERIOD(rdi)		((csid_is_lite(csid) ? 0x230 : 0x330)\
 							+ 0x100 * (rdi))
 
+/* IPP (Image Pixel Path) registers - feed VFE CAMIF for PIX processing */
+#define CSID_IPP_IRQ_STATUS			0x30
+#define CSID_IPP_IRQ_MASK			0x34
+#define CSID_IPP_IRQ_CLEAR			0x38
+#define		CSID_IPP_IRQ_RST_DONE		BIT(1)
+#define		CSID_IPP_IRQ_FIFO_OVERFLOW	BIT(2)
+#define CSID_IPP_CFG0				0x200
+#define		CSID_IPP_CFG0_PIX_STORE_EN	BIT(7)
+#define		CSID_IPP_CFG0_EARLY_EOF_EN	BIT(29)
+#define CSID_IPP_CFG1				0x204
+#define CSID_IPP_CTRL				0x208
+#define		CSID_IPP_CTRL_RESUME		BIT(0)
+#define CSID_IPP_FRM_DROP_PATTERN		0x20c
+#define CSID_IPP_FRM_DROP_PERIOD		0x210
+#define CSID_IPP_IRQ_SUBSAMPLE_PATTERN		0x214
+#define CSID_IPP_IRQ_SUBSAMPLE_PERIOD		0x218
+#define CSID_IPP_CROP_H				0x21c
+#define CSID_IPP_CROP_V				0x220
+#define CSID_IPP_RPP_PIX_DROP_PATTERN		0x224
+#define CSID_IPP_RPP_PIX_DROP_PERIOD		0x228
+#define CSID_IPP_RPP_LINE_DROP_PATTERN		0x22c
+#define CSID_IPP_RPP_LINE_DROP_PERIOD		0x230
+
 #define CSID_TPG_CTRL		0x600
 #define		TPG_CTRL_TEST_EN		0
 #define		TPG_CTRL_FS_PKT_EN		1
@@ -332,6 +355,75 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 
 	writel_relaxed(val, csid->base + CSID_RDI_CFG0(port));
 }
 
+/*
+ * __csid_configure_ipp_stream - Configure CSID IPP path for PIX processing
+ *
+ * On non-lite CSID gen2, stream/pad 3 is the IPP path feeding VFE CAMIF
+ * (used by the full VFE PIX line). Register layout follows vendor CSID 175.
+ */
+static void __csid_configure_ipp_stream(struct csid_device *csid, u8 enable, u8 vc)
+{
+	struct v4l2_mbus_framefmt *input_format =
+		&csid->fmt[MSM_CSID_PAD_FIRST_SRC + 3];
+	const struct csid_format_info *format =
+		csid_get_fmt_entry(csid->res->formats->formats,
+				   csid->res->formats->nformats,
+				   input_format->code);
+	u32 val;
+
+	val = 1 << RDI_CFG0_BYTE_CNTR_EN;
+	val |= 1 << RDI_CFG0_FORMAT_MEASURE_EN;
+	val |= CSID_IPP_CFG0_PIX_STORE_EN;
+	val |= format->decode_format << RDI_CFG0_DECODE_FORMAT;
+	val |= format->data_type << RDI_CFG0_DATA_TYPE;
+	val |= vc << RDI_CFG0_VIRTUAL_CHANNEL;
+	val |= 0 << RDI_CFG0_DT_ID;
+	writel_relaxed(val, csid->base + CSID_IPP_CFG0);
+
+	val = readl_relaxed(csid->base + CSID_IPP_CFG1);
+	val |= 2; /* CSID_TIMESTAMP_STB_POST_IRQ */
+	writel_relaxed(val, csid->base + CSID_IPP_CFG1);
+
+	writel_relaxed(0, csid->base + CSID_IPP_FRM_DROP_PATTERN);
+	writel_relaxed(1, csid->base + CSID_IPP_FRM_DROP_PERIOD);
+	writel_relaxed(0, csid->base + CSID_IPP_IRQ_SUBSAMPLE_PATTERN);
+	writel_relaxed(1, csid->base + CSID_IPP_IRQ_SUBSAMPLE_PERIOD);
+	writel_relaxed(0, csid->base + CSID_IPP_RPP_PIX_DROP_PATTERN);
+	writel_relaxed(1, csid->base + CSID_IPP_RPP_PIX_DROP_PERIOD);
+	writel_relaxed(0, csid->base + CSID_IPP_RPP_LINE_DROP_PATTERN);
+	writel_relaxed(1, csid->base + CSID_IPP_RPP_LINE_DROP_PERIOD);
+	writel_relaxed(0, csid->base + CSID_IPP_CROP_H);
+	writel_relaxed(0, csid->base + CSID_IPP_CROP_V);
+
+	val = readl_relaxed(csid->base + CSID_IPP_CFG0);
+	if (enable)
+		val |= BIT(31);
+	else
+		val &= ~BIT(31);
+	writel_relaxed(val, csid->base + CSID_IPP_CFG0);
+
+	writel_relaxed(0x7fff, csid->base + CSID_IPP_IRQ_CLEAR);
+
+	writel_relaxed(0, csid->base + CSID_IPP_CTRL);
+	if (enable)
+		writel_relaxed(CSID_IPP_CTRL_RESUME, csid->base + CSID_IPP_CTRL);
+
+	if (enable)
+		writel_relaxed(CSID_IPP_IRQ_RST_DONE |
+			       CSID_IPP_IRQ_FIFO_OVERFLOW,
+			       csid->base + CSID_IPP_IRQ_MASK);
+	else
+		writel_relaxed(0, csid->base + CSID_IPP_IRQ_MASK);
+
+	dev_info(csid->camss->dev,
+		 "CSID%d IPP %s: code=0x%x dt=%u decode=%u vc=%u %ux%u cfg0=0x%x mask=0x%lx\n",
+		 csid->id, enable ? "enable" : "disable", input_format->code,
+		 format->data_type, format->decode_format, vc,
+		 input_format->width, input_format->height, val,
+		 (unsigned long)(enable ? (CSID_IPP_IRQ_RST_DONE |
+					   CSID_IPP_IRQ_FIFO_OVERFLOW) : 0));
+}
+
 static void csid_configure_stream(struct csid_device *csid, u8 enable)
 {
 	struct csid_testgen_config *tg = &csid->testgen;
@@ -343,9 +435,14 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
 			if (tg->enabled)
 				__csid_configure_testgen(csid, enable, i, 0);
 
-			__csid_configure_rdi_stream(csid, enable, i, 0);
-			__csid_configure_rx(csid, &csid->phy, 0);
-			__csid_ctrl_rdi(csid, enable, i);
+			if (i == 3 && !csid_is_lite(csid)) {
+				__csid_configure_ipp_stream(csid, enable, 0);
+				__csid_configure_rx(csid, &csid->phy, 0);
+			} else {
+				__csid_configure_rdi_stream(csid, enable, i, 0);
+				__csid_configure_rx(csid, &csid->phy, 0);
+				__csid_ctrl_rdi(csid, enable, i);
+			}
 		}
 }
 
@@ -378,11 +475,20 @@ static irqreturn_t csid_isr(int irq, void *dev)
 	val = readl_relaxed(csid->base + CSID_CSI2_RX_IRQ_STATUS);
 	writel_relaxed(val, csid->base + CSID_CSI2_RX_IRQ_CLEAR);
 
-	/* Read and clear IRQ status for each enabled RDI channel */
+	/* Read and clear IRQ status for each enabled stream */
 	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++)
 		if (csid->phy.en_vc & BIT(i)) {
-			val = readl_relaxed(csid->base + CSID_CSI2_RDIN_IRQ_STATUS(i));
-			writel_relaxed(val, csid->base + CSID_CSI2_RDIN_IRQ_CLEAR(i));
+			if (i == 3 && !csid_is_lite(csid)) {
+				val = readl_relaxed(csid->base + CSID_IPP_IRQ_STATUS);
+				writel_relaxed(val, csid->base + CSID_IPP_IRQ_CLEAR);
+				if (val)
+					dev_info_ratelimited(csid->camss->dev,
+							     "CSID%d IPP irq status=0x%x\n",
+							     csid->id, val);
+			} else {
+				val = readl_relaxed(csid->base + CSID_CSI2_RDIN_IRQ_STATUS(i));
+				writel_relaxed(val, csid->base + CSID_CSI2_RDIN_IRQ_CLEAR(i));
+			}
 		}
 
 	val = 1 << IRQ_CMD_CLEAR;
@@ -411,6 +517,11 @@ static int csid_reset(struct csid_device *csid)
 	writel_relaxed(1, csid->base + CSID_IRQ_CMD);
 	writel_relaxed(1, csid->base + CSID_TOP_IRQ_MASK);
 	writel_relaxed(1, csid->base + CSID_IRQ_CMD);
+
+	if (!csid_is_lite(csid)) {
+		writel_relaxed(0, csid->base + CSID_IPP_IRQ_MASK);
+		writel_relaxed(0x7fff, csid->base + CSID_IPP_IRQ_CLEAR);
+	}
 
 	/* preserve registers */
 	val = 0x1e << RST_STROBES;

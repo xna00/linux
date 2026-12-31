@@ -62,6 +62,7 @@
 
 #define VFE_IRQ_STATUS_0				(0x06c)
 #define		STATUS_0_CAMIF_SOF			BIT(0)
+#define		STATUS_0_CAMIF_REG_UPDATE		BIT(4)
 #define		STATUS_0_RDI_REG_UPDATE(n)		BIT((n) + 5)
 #define		STATUS_0_IMAGE_MASTER_PING_PONG(n)	BIT((n) + 8)
 #define		STATUS_0_IMAGE_COMPOSITE_DONE(n)	BIT((n) + 25)
@@ -92,8 +93,76 @@
 #define		CFG_FRAME_BASED_EN		BIT(10)
 #define		CFG_RAW_CROP_EN			BIT(22)
 
+#define VFE_CAMIF_LINE_SKIP_PATTERN		(0x488)
+#define VFE_CAMIF_PIXEL_SKIP_PATTERN		(0x48c)
+#define VFE_CAMIF_SKIP_PERIOD			(0x490)
+#define VFE_CAMIF_IRQ_SUBSAMPLE_PATTERN		(0x49c)
+#define VFE_EPOCH_IRQ				(0x4a0)
+#define VFE_CAMIF_RAW_CROP_WIDTH		(0xce4)
+#define VFE_CAMIF_RAW_CROP_HEIGHT		(0xce8)
+
 #define VFE_REG_UPDATE_CMD			(0x4ac)
+#define		REG_UPDATE_PIX			BIT(0)
 #define		REG_UPDATE_RDI(n)		BIT(1 + (n))
+
+/* ISP module registers */
+#define VFE_MODULE_EN				(0x040)
+#define VFE_MODULE_STATS			(0x044)
+#define VFE_MODULE_COLOR			(0x048)
+#define VFE_MODULE_ZOOM				(0x04c)
+#define VFE_ROUND_CLAMP_CFG			(0xf00)
+
+/* Demux */
+#define VFE_DEMUX_CFG				(0x560)
+
+/* White balance */
+#define VFE_WB_CFG				(0x6fc)
+
+/* Black level */
+#define VFE_BLC_CFG				(0x6b0)
+
+/* Debayer */
+#define VFE_DEMOSAIC_CFG			(0x6f8)
+#define VFE_DEMOSAIC_CFG1			(0x71c)
+
+/* Color correction */
+#define VFE_CC_CFG				(0x760)
+
+/* YUV conversion */
+#define VFE_YUV_CFG				(0xf30)
+
+/* Crop */
+#define VFE_CROP_Y_WIDTH			(0xe0c)
+#define VFE_CROP_UV_WIDTH			(0xe2c)
+#define VFE_CROP_Y_HEIGHT			(0xe10)
+#define VFE_CROP_Y_WIDTH_OUT			(0xe14)
+#define VFE_CROP_UV_HEIGHT			(0xe30)
+#define VFE_CROP_UV_WIDTH_OUT			(0xe34)
+#define VFE_CROP_Y_RND				(0xe18)
+#define VFE_CROP_UV_RND				(0xe38)
+
+/* Scaler */
+#define VFE_SCALE_Y_CFG				(0xa3c)
+#define VFE_SCALE_UV_CFG			(0xa68)
+
+/* DMI */
+#define VFE_DMI_CFG				(0xc24)
+#define VFE_DMI_ADDR				(0xc28)
+#define VFE_DMI_DATA_LO				(0xc30)
+#define		DMI_AUTO_INC_EN			BIT(8)
+
+/* Gamma (RGB_LUT) */
+#define VFE_GAMMA_CFG				(0x798)
+#define		DMI_RAM_SEL_GLUT_CH0_BANK0	26
+#define		DMI_RAM_SEL_GLUT_CH1_BANK0	28
+#define		DMI_RAM_SEL_GLUT_CH2_BANK0	30
+
+/* Linearization */
+#define VFE_LINEAR_CFG				(0x4dc)
+#define VFE_LINEAR_PTS				(0x4e0)
+
+/* BUS composite groups (VFE 175: 0x2010 + 4*n) */
+#define VFE_BUS_COMP_GROUP(n)			(0x2010 + (n) * 4)
 
 #define VFE_BUS_IRQ_MASK(n)		(0x2044 + (n) * 4)
 #define VFE_BUS_IRQ_CLEAR(n)		(0x2050 + (n) * 4)
@@ -204,8 +273,277 @@ static void vfe_global_reset(struct vfe_device *vfe)
 	writel_relaxed(reset_bits, vfe->base + VFE_GLOBAL_RESET_CMD);
 }
 
+static u32 vfe_pix_pattern(u32 code)
+{
+	switch (code) {
+	case MEDIA_BUS_FMT_SRGGB8_1X8:
+	case MEDIA_BUS_FMT_SRGGB10_1X10:
+	case MEDIA_BUS_FMT_SRGGB12_1X12:
+	case MEDIA_BUS_FMT_SRGGB14_1X14:
+		return 0; /* RGRGRG / RGGB */
+	case MEDIA_BUS_FMT_SGRBG8_1X8:
+	case MEDIA_BUS_FMT_SGRBG10_1X10:
+	case MEDIA_BUS_FMT_SGRBG12_1X12:
+	case MEDIA_BUS_FMT_SGRBG14_1X14:
+		return 1; /* GRGRGR / GRBG */
+	case MEDIA_BUS_FMT_SBGGR8_1X8:
+	case MEDIA_BUS_FMT_SBGGR10_1X10:
+	case MEDIA_BUS_FMT_SBGGR12_1X12:
+	case MEDIA_BUS_FMT_SBGGR14_1X14:
+		return 2; /* BGBGBG / BGGR */
+	case MEDIA_BUS_FMT_SGBRG8_1X8:
+	case MEDIA_BUS_FMT_SGBRG10_1X10:
+	case MEDIA_BUS_FMT_SGBRG12_1X12:
+	case MEDIA_BUS_FMT_SGBRG14_1X14:
+		return 3; /* GBGBGB / GBRG */
+	default:
+		return 0;
+	}
+}
+
+static void vfe_dmi_upload_lut(struct vfe_device *vfe, u8 ram_sel,
+			       const u32 *data, int count)
+{
+	int i;
+
+	writel_relaxed(DMI_AUTO_INC_EN | ram_sel, vfe->base + VFE_DMI_CFG);
+	writel_relaxed(0, vfe->base + VFE_DMI_ADDR);
+
+	for (i = 0; i < count; i++)
+		writel_relaxed(data[i], vfe->base + VFE_DMI_DATA_LO);
+
+	writel_relaxed(0, vfe->base + VFE_DMI_CFG);
+}
+
+static void vfe_pix_gamma_lut(u32 *lut, int count)
+{
+	u32 val[65];
+	int i;
+
+	/* OS04C10 style gamma: (10*x)/(1+9*x), 65 points -> 64 packed entries */
+	for (i = 0; i <= 64; i++) {
+		u32 num = 10 * i * 1023;
+		u32 den = 64 + 9 * i;
+
+		val[i] = (num + den / 2) / den;
+	}
+
+	for (i = 0; i < count; i++)
+		lut[i] = val[i] | ((val[i + 1] - val[i]) << 10);
+}
+
+static void vfe_pix_configure_isp(struct vfe_device *vfe,
+				  struct vfe_line *line)
+{
+	struct v4l2_mbus_framefmt *in_fmt = &line->fmt[MSM_VFE_PAD_SINK];
+	struct v4l2_pix_format_mplane *pix =
+		&line->video_out.active_fmt.fmt.pix_mp;
+	u32 in_w = in_fmt->width;
+	u32 in_h = in_fmt->height;
+	u32 out_w = pix->width;
+	u32 out_h = pix->height;
+	u32 pattern = vfe_pix_pattern(in_fmt->code);
+	u32 gamma[64];
+	u8 wm_y = line->output.wm_idx[0];
+	u8 wm_uv = line->output.wm_idx[1];
+
+	dev_info(vfe->camss->dev,
+		 "VFE%d PIX cfg: in=%ux%u code=0x%x out=%ux%u fourcc=%c%c%c%c bpl=%u pattern=%u wm=%u/%u\n",
+		 vfe->id, in_w, in_h, in_fmt->code, out_w, out_h,
+		 pix->pixelformat & 0xff,
+		 (pix->pixelformat >> 8) & 0xff,
+		 (pix->pixelformat >> 16) & 0xff,
+		 (pix->pixelformat >> 24) & 0xff,
+		 pix->plane_fmt[0].bytesperline, pattern, wm_y, wm_uv);
+
+	/* Force clocks on for all ISP module groups. */
+	writel_relaxed(0xffffffff, vfe->base + 0x02c);
+	writel_relaxed(0xffffffff, vfe->base + 0x030);
+	writel_relaxed(0xffffffff, vfe->base + 0x034);
+	writel_relaxed(0xffffffff, vfe->base + 0x038);
+	writel_relaxed(0xffffffff, vfe->base + 0x03c);
+
+	/* CORE_CFG: Bayer pattern, input mux CAMIF */
+	writel_relaxed(pattern, vfe->base + VFE_CORE_CFG);
+
+	/*
+	 * Module enables.
+	 * LENS_EN: DEMUX(2) + DEMO(10) + BLACK_LEVEL(11), linearization off.
+	 *   (Bit 1 is linearization; only enable it when its DMI LUT is loaded,
+	 *   otherwise the uninitialized LUT saturates the pipeline.)
+	 * COLOR_EN: COLOR_CORRECT(1) + RGB_LUT(3).
+	 * ZOOM_EN: Y_SCALER(0) + UV_SCALER(3) + Y_CROP(4).
+	 */
+	writel_relaxed(0x00000c04, vfe->base + VFE_MODULE_EN);
+	writel_relaxed(0x00000000, vfe->base + VFE_MODULE_STATS);
+	writel_relaxed(0x0000000a, vfe->base + VFE_MODULE_COLOR);
+	writel_relaxed(0x00000019, vfe->base + VFE_MODULE_ZOOM);
+	writel_relaxed(0x00000000, vfe->base + VFE_ROUND_CLAMP_CFG);
+
+	/* Demux configuration. The last two words select the Bayer phase. */
+	writel_relaxed(0x00000001, vfe->base + VFE_DEMUX_CFG + 0x00);
+	writel_relaxed(0x04440444, vfe->base + VFE_DEMUX_CFG + 0x04);
+	writel_relaxed(0x04450445, vfe->base + VFE_DEMUX_CFG + 0x08);
+	writel_relaxed(0x04440444, vfe->base + VFE_DEMUX_CFG + 0x0c);
+	writel_relaxed(0x04450445, vfe->base + VFE_DEMUX_CFG + 0x10);
+	switch (pattern) {
+	case 0: /* RGGB: HAL writes even=0xc9, odd=0xac */
+		writel_relaxed(0x000000c9, vfe->base + VFE_DEMUX_CFG + 0x14);
+		writel_relaxed(0x000000ac, vfe->base + VFE_DEMUX_CFG + 0x18);
+		break;
+	case 1: /* GRBG: even=0x9c, odd=0xca */
+		writel_relaxed(0x0000009c, vfe->base + VFE_DEMUX_CFG + 0x14);
+		writel_relaxed(0x000000ca, vfe->base + VFE_DEMUX_CFG + 0x18);
+		break;
+	case 2: /* BGGR: even=0xca, odd=0x9c */
+		writel_relaxed(0x000000ca, vfe->base + VFE_DEMUX_CFG + 0x14);
+		writel_relaxed(0x0000009c, vfe->base + VFE_DEMUX_CFG + 0x18);
+		break;
+	default: /* GBRG: even=0xac, odd=0xc9 */
+		writel_relaxed(0x000000ac, vfe->base + VFE_DEMUX_CFG + 0x14);
+		writel_relaxed(0x000000c9, vfe->base + VFE_DEMUX_CFG + 0x18);
+		break;
+	}
+	dev_info(vfe->camss->dev,
+		 "VFE%d PIX demux pattern=%u even/odd=0x%x/0x%x\n",
+		 vfe->id, pattern,
+		 readl_relaxed(vfe->base + VFE_DEMUX_CFG + 0x14),
+		 readl_relaxed(vfe->base + VFE_DEMUX_CFG + 0x18));
+
+	/* White balance: unity */
+	writel_relaxed(0x00800080, vfe->base + VFE_WB_CFG + 0x00);
+	writel_relaxed(0x00000080, vfe->base + VFE_WB_CFG + 0x04);
+	writel_relaxed(0x00000000, vfe->base + VFE_WB_CFG + 0x08);
+	writel_relaxed(0x00000000, vfe->base + VFE_WB_CFG + 0x0c);
+
+	/* Black level: scale 2048, offset 0 */
+	writel_relaxed(0x04000000, vfe->base + VFE_BLC_CFG + 0x00);
+	writel_relaxed(0x00000000, vfe->base + VFE_BLC_CFG + 0x04);
+	writel_relaxed(0x00000000, vfe->base + VFE_BLC_CFG + 0x08);
+
+	/* Debayer */
+	writel_relaxed(0x00000100, vfe->base + VFE_DEMOSAIC_CFG);
+	writel_relaxed(0x00008000, vfe->base + VFE_DEMOSAIC_CFG1);
+	writel_relaxed(0x08000066, vfe->base + VFE_DEMOSAIC_CFG1 + 0x04);
+
+	/* Color correction: identity matrix (Q/128) */
+	writel_relaxed(0x00000080, vfe->base + VFE_CC_CFG + 0x00);
+	writel_relaxed(0x00000000, vfe->base + VFE_CC_CFG + 0x04);
+	writel_relaxed(0x00000000, vfe->base + VFE_CC_CFG + 0x08);
+	writel_relaxed(0x00000000, vfe->base + VFE_CC_CFG + 0x0c);
+	writel_relaxed(0x00000080, vfe->base + VFE_CC_CFG + 0x10);
+	writel_relaxed(0x00000000, vfe->base + VFE_CC_CFG + 0x14);
+	writel_relaxed(0x00000000, vfe->base + VFE_CC_CFG + 0x18);
+	writel_relaxed(0x00000000, vfe->base + VFE_CC_CFG + 0x1c);
+	writel_relaxed(0x00000080, vfe->base + VFE_CC_CFG + 0x20);
+
+	/* YUV conversion: BT.601 matrix from openpilot */
+	writel_relaxed(0x00680208, vfe->base + VFE_YUV_CFG + 0x00);
+	writel_relaxed(0x00000108, vfe->base + VFE_YUV_CFG + 0x04);
+	writel_relaxed(0x00400000, vfe->base + VFE_YUV_CFG + 0x08);
+	writel_relaxed(0x03ff0000, vfe->base + VFE_YUV_CFG + 0x0c);
+	writel_relaxed(0x01c01ed8, vfe->base + VFE_YUV_CFG + 0x10);
+	writel_relaxed(0x00001f68, vfe->base + VFE_YUV_CFG + 0x14);
+	writel_relaxed(0x02000000, vfe->base + VFE_YUV_CFG + 0x18);
+	writel_relaxed(0x03ff0000, vfe->base + VFE_YUV_CFG + 0x1c);
+	writel_relaxed(0x1fb81e88, vfe->base + VFE_YUV_CFG + 0x20);
+	writel_relaxed(0x000001c0, vfe->base + VFE_YUV_CFG + 0x24);
+	writel_relaxed(0x02000000, vfe->base + VFE_YUV_CFG + 0x28);
+	writel_relaxed(0x03ff0000, vfe->base + VFE_YUV_CFG + 0x2c);
+
+	/* Scaler: dynamic input/output sizes */
+	writel_relaxed(0x00000003, vfe->base + VFE_SCALE_Y_CFG + 0x00);
+	writel_relaxed(((out_w - 1) << 16) | (in_w - 1),
+		       vfe->base + VFE_SCALE_Y_CFG + 0x04);
+	writel_relaxed(0x30036666, vfe->base + VFE_SCALE_Y_CFG + 0x08);
+	writel_relaxed(0x00000000, vfe->base + VFE_SCALE_Y_CFG + 0x0c);
+	writel_relaxed(0x00000000, vfe->base + VFE_SCALE_Y_CFG + 0x10);
+	writel_relaxed(in_w - 1, vfe->base + VFE_SCALE_Y_CFG + 0x14);
+	writel_relaxed(((out_h - 1) << 16) | (in_h - 1),
+		       vfe->base + VFE_SCALE_Y_CFG + 0x18);
+	writel_relaxed(0x30036666, vfe->base + VFE_SCALE_Y_CFG + 0x1c);
+	writel_relaxed(0x00000000, vfe->base + VFE_SCALE_Y_CFG + 0x20);
+	writel_relaxed(0x00000000, vfe->base + VFE_SCALE_Y_CFG + 0x24);
+	writel_relaxed(in_h - 1, vfe->base + VFE_SCALE_Y_CFG + 0x28);
+
+	writel_relaxed(0x00000003, vfe->base + VFE_SCALE_UV_CFG + 0x00);
+	writel_relaxed((((out_w / 2) - 1) << 16) | (in_w - 1),
+		       vfe->base + VFE_SCALE_UV_CFG + 0x04);
+	writel_relaxed(0x3006cccc, vfe->base + VFE_SCALE_UV_CFG + 0x08);
+	writel_relaxed(0x00000000, vfe->base + VFE_SCALE_UV_CFG + 0x0c);
+	writel_relaxed(0x00000000, vfe->base + VFE_SCALE_UV_CFG + 0x10);
+	writel_relaxed(in_w - 1, vfe->base + VFE_SCALE_UV_CFG + 0x14);
+	writel_relaxed((((out_h / 2) - 1) << 16) | (in_h - 1),
+		       vfe->base + VFE_SCALE_UV_CFG + 0x18);
+	writel_relaxed(0x3006cccc, vfe->base + VFE_SCALE_UV_CFG + 0x1c);
+	writel_relaxed(0x00000000, vfe->base + VFE_SCALE_UV_CFG + 0x20);
+	writel_relaxed(0x00000000, vfe->base + VFE_SCALE_UV_CFG + 0x24);
+	writel_relaxed(in_h - 1, vfe->base + VFE_SCALE_UV_CFG + 0x28);
+
+	/* Crop */
+	writel_relaxed(0x00000e00, vfe->base + VFE_CROP_Y_WIDTH);
+	writel_relaxed(0x00000e00, vfe->base + VFE_CROP_UV_WIDTH);
+	writel_relaxed(out_h - 1, vfe->base + VFE_CROP_Y_HEIGHT);
+	writel_relaxed(out_w - 1, vfe->base + VFE_CROP_Y_WIDTH_OUT);
+	writel_relaxed(out_h / 2 - 1, vfe->base + VFE_CROP_UV_HEIGHT);
+	writel_relaxed(out_w - 1, vfe->base + VFE_CROP_UV_WIDTH_OUT);
+	writel_relaxed(0x0ff00000, vfe->base + VFE_CROP_Y_RND + 0x00);
+	writel_relaxed(0x00000016, vfe->base + VFE_CROP_Y_RND + 0x04);
+	writel_relaxed(0x0ff00000, vfe->base + VFE_CROP_UV_RND + 0x00);
+	writel_relaxed(0x00000017, vfe->base + VFE_CROP_UV_RND + 0x04);
+
+	/* CAMIF */
+	writel_relaxed(CMD_CLEAR_CAMIF_STATUS, vfe->base + VFE_CAMIF_CMD);
+	writel_relaxed(CFG_RAW_CROP_EN | CFG_VFE_OUTPUT_EN | CFG_BUS_OUTPUT_EN,
+		       vfe->base + VFE_CAMIF_CFG);
+	writel_relaxed(0x00000000, vfe->base + VFE_CAMIF_LINE_SKIP_PATTERN);
+	writel_relaxed(0x00000000, vfe->base + VFE_CAMIF_PIXEL_SKIP_PATTERN);
+	writel_relaxed(0x00000f0f, vfe->base + VFE_CAMIF_SKIP_PERIOD);
+	writel_relaxed(0x00000001, vfe->base + VFE_CAMIF_IRQ_SUBSAMPLE_PATTERN);
+	writel_relaxed(((in_h / 2) << 16) | 0x14, vfe->base + VFE_EPOCH_IRQ);
+
+	/* ISP flush/halt config and dual PD CGC override */
+	writel_relaxed(0x01010000, vfe->base + 0xf80);
+	writel_relaxed(0x01010000, vfe->base + 0xf84);
+	writel_relaxed(0x01010000, vfe->base + 0xf88);
+	writel_relaxed(0x01010000, vfe->base + 0xf8c);
+	writel_relaxed(0x00000001, vfe->base + 0xfac);
+
+	/* CAMIF raw crop: full frame */
+	writel_relaxed(in_w - 1, vfe->base + VFE_CAMIF_RAW_CROP_WIDTH);
+	writel_relaxed(in_h - 1, vfe->base + VFE_CAMIF_RAW_CROP_HEIGHT);
+
+	/* Linearization disabled */
+	writel_relaxed(0x00000000, vfe->base + VFE_LINEAR_CFG);
+
+	/* Gamma LUT on all 3 channels */
+	vfe_pix_gamma_lut(gamma, ARRAY_SIZE(gamma));
+	vfe_dmi_upload_lut(vfe, DMI_RAM_SEL_GLUT_CH0_BANK0,
+			   gamma, ARRAY_SIZE(gamma));
+	vfe_dmi_upload_lut(vfe, DMI_RAM_SEL_GLUT_CH1_BANK0,
+			   gamma, ARRAY_SIZE(gamma));
+	vfe_dmi_upload_lut(vfe, DMI_RAM_SEL_GLUT_CH2_BANK0,
+			   gamma, ARRAY_SIZE(gamma));
+	writel_relaxed(0x00000000, vfe->base + VFE_GAMMA_CFG);
+
+	/* Composite group 0 groups Y and UV write masters. */
+	writel_relaxed(BIT(wm_y) | BIT(wm_uv),
+		       vfe->base + VFE_BUS_COMP_GROUP(0));
+
+	dev_info(vfe->camss->dev,
+		 "VFE%d PIX cfg done: gamma[0]=0x%x gamma[63]=0x%x comp_mask=0x%lx\n",
+		 vfe->id, gamma[0], gamma[63],
+		 (unsigned long)(BIT(wm_y) | BIT(wm_uv)));
+
+	/* Ensure all register writes complete before reg_update */
+	wmb();
+}
+
 static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 {
+	struct v4l2_pix_format_mplane *pix =
+		&line->video_out.active_fmt.fmt.pix_mp;
+	bool is_pix = (line->id == VFE_LINE_PIX && !vfe_is_lite(vfe));
 	u32 val;
 
 	/*Set Debug Registers*/
@@ -227,6 +565,42 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 	writel_relaxed(val, vfe->base + VFE_BUS_WM_ADDR_SYNC_NO_SYNC);
 
 	writel_relaxed(0xf, vfe->base + VFE_BUS_WM_BURST_LIMIT(wm));
+
+	if (is_pix) {
+		u32 stride = pix->plane_fmt[0].bytesperline;
+		u32 height = pix->height;
+		u32 packer = 0x0e;
+		bool is_uv = (wm != line->output.wm_idx[0]);
+
+		if (is_uv)
+			height /= 2;
+		if (pix->pixelformat == V4L2_PIX_FMT_NV21 && is_uv)
+			packer = 0x0f;
+
+		writel_relaxed(pix->width,
+			       vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
+		writel_relaxed(height,
+			       vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(wm));
+		writel_relaxed(packer,
+			       vfe->base + VFE_BUS_WM_PACKER_CFG(wm));
+		writel_relaxed(stride, vfe->base + VFE_BUS_WM_STRIDE(wm));
+
+		writel_relaxed(0, vfe->base +
+			       VFE_BUS_WM_IRQ_SUBSAMPLE_PERIOD(wm));
+		writel_relaxed(1, vfe->base +
+			       VFE_BUS_WM_IRQ_SUBSAMPLE_PATTERN(wm));
+		writel_relaxed(0, vfe->base + VFE_BUS_WM_FRAMEDROP_PERIOD(wm));
+		writel_relaxed(1, vfe->base + VFE_BUS_WM_FRAMEDROP_PATTERN(wm));
+
+		val = 1 << WM_CFG_EN | MODE_QCOM_PLAIN << WM_CFG_MODE;
+		writel_relaxed(val, vfe->base + VFE_BUS_WM_CFG(wm));
+
+		dev_info(vfe->camss->dev,
+			 "VFE%d PIX wm_start wm%u (%s): %ux%u stride=%u packer=0x%x cfg=0x%x\n",
+			 vfe->id, wm, is_uv ? "UV" : "Y", pix->width,
+			 height, stride, packer, val);
+		return;
+	}
 
 	val = WM_BUFFER_DEFAULT_WIDTH;
 	writel_relaxed(val, vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
@@ -260,13 +634,52 @@ static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
 		&line->video_out.active_fmt.fmt.pix_mp;
 	u32 stride = pix->plane_fmt[0].bytesperline;
 
+	if (line->id == VFE_LINE_PIX && !vfe_is_lite(vfe)) {
+		u32 height = pix->height;
+		u32 packer = 0x0e;
+		u32 frame_inc;
+		bool is_uv = (wm != line->output.wm_idx[0]);
+
+		if (is_uv)
+			height /= 2;
+		if (pix->pixelformat == V4L2_PIX_FMT_NV21 && is_uv)
+			packer = 0x0f;
+
+		frame_inc = stride * height;
+
+		writel_relaxed(addr, vfe->base + VFE_BUS_WM_IMAGE_ADDR(wm));
+		writel_relaxed(pix->width,
+			       vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
+		writel_relaxed(height,
+			       vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(wm));
+		writel_relaxed(packer,
+			       vfe->base + VFE_BUS_WM_PACKER_CFG(wm));
+		writel_relaxed(stride, vfe->base + VFE_BUS_WM_STRIDE(wm));
+		writel_relaxed(frame_inc, vfe->base + VFE_BUS_WM_FRAME_INC(wm));
+		writel_relaxed(1 << WM_CFG_EN,
+			       vfe->base + VFE_BUS_WM_CFG(wm));
+
+		dev_info_ratelimited(vfe->camss->dev,
+				     "VFE%d PIX wm_update wm%u (%s): addr=0x%llx stride=%u h=%u inc=%u\n",
+				     vfe->id, wm, is_uv ? "UV" : "Y",
+				     (unsigned long long)addr,
+				     stride, height, frame_inc);
+		return;
+	}
+
 	writel_relaxed(addr, vfe->base + VFE_BUS_WM_IMAGE_ADDR(wm));
 	writel_relaxed(stride * pix->height, vfe->base + VFE_BUS_WM_FRAME_INC(wm));
 }
 
 static void vfe_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
 {
-	vfe->reg_update |= REG_UPDATE_RDI(line_id);
+	if (line_id == VFE_LINE_PIX && !vfe_is_lite(vfe))
+		vfe->reg_update |= REG_UPDATE_PIX;
+	else
+		vfe->reg_update |= REG_UPDATE_RDI(line_id);
+
+	dev_dbg(vfe->camss->dev, "VFE%d reg_update line=%d mask=0x%x\n",
+		vfe->id, line_id, vfe->reg_update);
 
 	/* Enforce ordering between previous reg writes and reg update */
 	wmb();
@@ -280,7 +693,10 @@ static void vfe_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
 static inline void vfe_reg_update_clear(struct vfe_device *vfe,
 					enum vfe_line_id line_id)
 {
-	vfe->reg_update &= ~REG_UPDATE_RDI(line_id);
+	if (line_id == VFE_LINE_PIX && !vfe_is_lite(vfe))
+		vfe->reg_update &= ~REG_UPDATE_PIX;
+	else
+		vfe->reg_update &= ~REG_UPDATE_RDI(line_id);
 }
 
 static void vfe_enable_irq_common(struct vfe_device *vfe)
@@ -329,6 +745,7 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 {
 	struct vfe_device *vfe = dev;
 	u32 status0, status1, vfe_bus_status[VFE_LINE_NUM_MAX];
+	int rdi_num = vfe->res->is_lite ? 4 : 3;
 	int i, wm;
 
 	status0 = readl_relaxed(vfe->base + VFE_IRQ_STATUS_0);
@@ -337,7 +754,8 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 	writel_relaxed(status0, vfe->base + VFE_IRQ_CLEAR_0);
 	writel_relaxed(status1, vfe->base + VFE_IRQ_CLEAR_1);
 
-	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++) {
+	/* BUS has 3 IRQ status register sets (0..2). */
+	for (i = 0; i < 3; i++) {
 		vfe_bus_status[i] = readl_relaxed(vfe->base + VFE_BUS_IRQ_STATUS(i));
 		writel_relaxed(vfe_bus_status[i], vfe->base + VFE_BUS_IRQ_CLEAR(i));
 	}
@@ -348,14 +766,33 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 	writel_relaxed(CMD_GLOBAL_CLEAR, vfe->base + VFE_IRQ_CMD);
 	writel_relaxed(1, vfe->base + VFE_BUS_IRQ_CLEAR_GLOBAL);
 
+	if (status0 & (STATUS_0_CAMIF_SOF | STATUS_0_CAMIF_REG_UPDATE |
+		       STATUS_0_RDI_REG_UPDATE(0) | STATUS_0_RDI_REG_UPDATE(1) |
+		       STATUS_0_RDI_REG_UPDATE(2)))
+		dev_dbg(vfe->camss->dev,
+			"VFE%d isr0=0x%x isr1=0x%x bus0=0x%x bus1=0x%x\n",
+			vfe->id, status0, status1, vfe_bus_status[0],
+			vfe_bus_status[1]);
+
 	if (status0 & STATUS_0_RESET_ACK)
 		vfe->isr_ops.reset_ack(vfe);
 
-	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++)
+	if (!vfe->res->is_lite) {
+		if (status0 & STATUS_0_CAMIF_SOF)
+			vfe->isr_ops.sof(vfe, VFE_LINE_PIX);
+		if (status0 & STATUS_0_CAMIF_REG_UPDATE) {
+			dev_info_ratelimited(vfe->camss->dev,
+					     "VFE%d PIX reg_update done\n",
+					     vfe->id);
+			vfe->isr_ops.reg_update(vfe, VFE_LINE_PIX);
+		}
+	}
+
+	for (i = VFE_LINE_RDI0; i < rdi_num; i++)
 		if (status0 & STATUS_0_RDI_REG_UPDATE(i))
 			vfe->isr_ops.reg_update(vfe, i);
 
-	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++)
+	for (i = VFE_LINE_RDI0; i < rdi_num; i++)
 		if (status1 & STATUS_1_RDI_SOF(i))
 			vfe->isr_ops.sof(vfe, i);
 
@@ -363,9 +800,21 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 		if (vfe_bus_status[0] & STATUS0_COMP_BUF_DONE(i))
 			vfe->isr_ops.comp_done(vfe, i);
 
-	for (wm = 0; wm < MSM_VFE_IMAGE_MASTERS_NUM; wm++)
-		if (vfe_bus_status[1] & STATUS1_WM_CLIENT_BUF_DONE(wm))
-			vfe->isr_ops.wm_done(vfe, wm);
+	for (wm = 0; wm < MSM_VFE_IMAGE_MASTERS_NUM; wm++) {
+		if (!(vfe_bus_status[1] & STATUS1_WM_CLIENT_BUF_DONE(wm)))
+			continue;
+
+		if (vfe->wm_output_map[wm] == VFE_LINE_NONE)
+			continue;
+
+		/* Multi-WM PIX is completed through composite done. */
+		if (!vfe->res->is_lite &&
+		    vfe->wm_output_map[wm] == VFE_LINE_PIX &&
+		    vfe->line[VFE_LINE_PIX].output.wm_num > 1)
+			continue;
+
+		vfe->isr_ops.wm_done(vfe, wm);
+	}
 
 	return IRQ_HANDLED;
 }
@@ -405,6 +854,11 @@ static int vfe_enable(struct vfe_line *line)
 	ret = vfe_get_output_v2(line);
 	if (ret < 0)
 		goto error_get_output;
+
+	if (line->id == VFE_LINE_PIX && !vfe_is_lite(vfe)) {
+		vfe_pix_configure_isp(vfe, line);
+		vfe_reg_update(vfe, VFE_LINE_PIX);
+	}
 
 	ret = vfe_enable_output_v2(line);
 	if (ret < 0)
@@ -467,10 +921,11 @@ static void vfe_isr_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
  */
 static void vfe_isr_wm_done(struct vfe_device *vfe, u8 wm)
 {
-	struct vfe_line *line = &vfe->line[vfe->wm_output_map[wm]];
+	struct vfe_line *line;
 	struct camss_buffer *ready_buf;
 	struct vfe_output *output;
 	unsigned long flags;
+	unsigned int i;
 	u32 index;
 	u64 ts = ktime_get_ns();
 
@@ -481,7 +936,13 @@ static void vfe_isr_wm_done(struct vfe_device *vfe, u8 wm)
 				    "Received wm done for unmapped index\n");
 		goto out_unlock;
 	}
-	output = &vfe->line[vfe->wm_output_map[wm]].output;
+	line = &vfe->line[vfe->wm_output_map[wm]];
+	output = &line->output;
+
+	/* For multi-WM (PIX NV12), only process on the last WM. */
+	if (!vfe->res->is_lite && line->id == VFE_LINE_PIX &&
+	    output->wm_num > 1 && wm != output->wm_idx[output->wm_num - 1])
+		goto out_unlock;
 
 	ready_buf = output->buf[0];
 	if (!ready_buf) {
@@ -500,10 +961,20 @@ static void vfe_isr_wm_done(struct vfe_device *vfe, u8 wm)
 
 	output->buf[index] = vfe_buf_get_pending(output);
 
-	if (output->buf[index])
-		vfe_wm_update(vfe, output->wm_idx[0], output->buf[index]->addr[0], line);
-	else
+	if (output->buf[index]) {
+		for (i = 0; i < output->wm_num; i++)
+			vfe_wm_update(vfe, output->wm_idx[i],
+				      output->buf[index]->addr[i], line);
+	} else {
 		output->gen2.active_num--;
+	}
+
+	dev_info_ratelimited(vfe->camss->dev,
+			     "VFE%d line %d wm%u done: seq=%u ready=0x%llx next=%s active=%d\n",
+			     vfe->id, line->id, wm, ready_buf->vb.sequence,
+			     (unsigned long long)ready_buf->addr[0],
+			     output->buf[index] ? "queued" : "none",
+			     output->gen2.active_num);
 
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 

@@ -157,6 +157,7 @@ struct imx586 {
 	struct v4l2_ctrl	*exposure;
 	struct v4l2_ctrl	*anal_gain;
 	struct v4l2_ctrl	*digi_gain;
+	struct v4l2_ctrl	*test_pattern;
 
 	const struct imx586_mode *mode;
 };
@@ -852,7 +853,8 @@ static const struct imx586_mode imx586_supported_modes[] = {
 		.height		= 3000,
 		.hts_def	= 0x1EC0,
 		.vts_def	= 0x0C00,
-		.exp_def	= 0x0BD0,
+		/* V4L2 exposure is integration time in lines (VTS - SHR0). */
+		.exp_def	= 0x30,
 		.link_freq_index = 0,
 		.global_regs	= imx586_linear_10bit_global_regs,
 		.mode_regs	= imx586_4000x3000_regs,
@@ -975,12 +977,20 @@ static int imx586_set_ctrl(struct v4l2_ctrl *ctrl)
 		return ret;
 
 	switch (ctrl->id) {
-	case V4L2_CID_EXPOSURE:
+	case V4L2_CID_EXPOSURE: {
+		/* Sony SHR0 is the readout start line: exposure = VTS - SHR0. */
+		u32 cur_vts = mode->height + imx586->vblank->val;
+		u32 shr0 = ctrl->val < cur_vts ? cur_vts - ctrl->val : 0;
+
+		dev_info(imx586->dev,
+			 "set exposure=%u lines (vts=%u shr0=%u)\n",
+			 ctrl->val, cur_vts, shr0);
 		ret = imx586_write_reg(imx586->client, IMX586_REG_EXPOSURE_H,
-				       (ctrl->val >> 8) & 0xff);
+				       (shr0 >> 8) & 0xff);
 		ret |= imx586_write_reg(imx586->client, IMX586_REG_EXPOSURE_L,
-					ctrl->val & 0xff);
+					shr0 & 0xff);
 		break;
+	}
 
 	case V4L2_CID_ANALOGUE_GAIN:
 		/*
@@ -994,6 +1004,8 @@ static int imx586_set_ctrl(struct v4l2_ctrl *ctrl)
 		if (ctrl->val < IMX586_GAIN_MIN)
 			ctrl->val = IMX586_GAIN_MIN;
 		again_reg = 1024 - 1024 * 16 / ctrl->val;
+		dev_info(imx586->dev, "set analogue_gain=%u reg=0x%x\n",
+			 ctrl->val, again_reg);
 		ret = imx586_write_reg(imx586->client, IMX586_REG_GAIN_H,
 				       (again_reg >> 8) & 0x03);
 		ret |= imx586_write_reg(imx586->client, IMX586_REG_GAIN_L,
@@ -1124,10 +1136,11 @@ static int imx586_init_controls(struct imx586 *imx586)
 				  IMX586_DGAIN_MIN, IMX586_DGAIN_MAX,
 				  1, IMX586_DGAIN_DEFAULT);
 
-	v4l2_ctrl_new_std_menu_items(hdlr, &imx586_ctrl_ops,
-				     V4L2_CID_TEST_PATTERN,
-				     ARRAY_SIZE(imx586_test_pattern_menu) - 1,
-				     0, 0, imx586_test_pattern_menu);
+	imx586->test_pattern =
+		v4l2_ctrl_new_std_menu_items(hdlr, &imx586_ctrl_ops,
+					     V4L2_CID_TEST_PATTERN,
+					     ARRAY_SIZE(imx586_test_pattern_menu) - 1,
+					     0, 0, imx586_test_pattern_menu);
 
 	ret = v4l2_fwnode_device_parse(imx586->dev, &props);
 	if (ret)
@@ -1310,6 +1323,12 @@ static int imx586_enable_streams(struct v4l2_subdev *sd,
 	ret = imx586_write_array(imx586->client, imx586->mode->mode_regs);
 	if (ret)
 		goto err_pm;
+
+	dev_info(imx586->dev,
+		 "enable_streams: mode=%ux%u exposure=%d gain=%d test_pattern=%d\n",
+		 imx586->mode->width, imx586->mode->height,
+		 imx586->exposure->val, imx586->anal_gain->val,
+		 imx586->test_pattern->val);
 
 	ret = __v4l2_ctrl_handler_setup(&imx586->ctrl_handler);
 	if (ret)
