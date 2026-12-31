@@ -240,6 +240,32 @@ module_param_array(pix_cc_matrix, int, &pix_cc_matrix_nr, 0644);
 MODULE_PARM_DESC(pix_cc_matrix,
 		 "CC12 3x3 matrix in Q7 (RGB row-major); zero keeps identity");
 
+/*
+ * Linearization LUT upload notes (verified on VFE175 with IMX586):
+ *
+ * The stock HAL buffer holds the 9x4 linearization table as 36 u64
+ * entries (288 bytes) where each packed value lives in the upper 32
+ * bits: bits[13:0] = base (14-bit), bits[27:14] = slope (Q11, 2048 =
+ * 1.0), and the low 32 bits are zero. However, the VFE DMI RAM entry
+ * that the linearization hardware actually consumes is a 32-bit value
+ * = base | (slope << 14) written to VFE_DMI_DATA_LO (0xc30) with
+ * auto-increment. Writing the u64 words to DATA_LO (72 words) or
+ * writing the upper word to DATA_HI (0xc2c) yields a corrupted LUT
+ * (all-zero -> black, or bogus slopes -> false-color contours).
+ *
+ * So for linearization we take the high word of every u64 entry and
+ * upload 36 x u32 to DATA_LO. Gamma16 uses the same 32-bit path
+ * directly (64 x u32 entries). pix_lin_enable=0 disables the module
+ * (useful for A/B debugging); pix_stats_en sets VFE_MODULE_STATS.
+ */
+static unsigned int pix_lin_enable = 1;
+module_param(pix_lin_enable, uint, 0644);
+MODULE_PARM_DESC(pix_lin_enable, "Enable linearization module when tuning present (0/1)");
+
+static unsigned int pix_stats_en;
+module_param(pix_stats_en, uint, 0644);
+MODULE_PARM_DESC(pix_stats_en, "STATS module enable register value (0 keeps 0)");
+
 static struct vfe_pix_tuning *vfe_pix_load_tuning(struct vfe_device *vfe)
 {
 	const struct firmware *fw;
@@ -462,6 +488,26 @@ static void vfe_dmi_upload_lut(struct vfe_device *vfe, u8 ram_sel,
 	writel_relaxed(0, vfe->base + VFE_DMI_CFG);
 }
 
+/*
+ * Upload the linearization LUT stored as 36 u64 entries (2 u32 words per
+ * entry, packed value in the high word) to the DMI RAM as 36 u32 values
+ * written to DATA_LO.
+ */
+static void vfe_dmi_upload_linear_lut(struct vfe_device *vfe, u8 ram_sel,
+				      const u32 *data, int count)
+{
+	int entries = count / 2;
+	int i;
+
+	writel_relaxed(DMI_AUTO_INC_EN | ram_sel, vfe->base + VFE_DMI_CFG);
+	writel_relaxed(0, vfe->base + VFE_DMI_ADDR);
+
+	for (i = 0; i < entries; i++)
+		writel_relaxed(data[2 * i + 1], vfe->base + VFE_DMI_DATA_LO);
+
+	writel_relaxed(0, vfe->base + VFE_DMI_CFG);
+}
+
 static void vfe_pix_gamma_lut(u32 *lut, int count)
 {
 	u32 val[65];
@@ -525,16 +571,22 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 	 * before the module is enabled, otherwise the uninitialized LUT
 	 * saturates the pipeline. Only enable when tuning data is present.
 	 */
-	if (t) {
+	if (t && pix_lin_enable) {
 		for (i = 0; i < VFE_PIX_TUNING_LIN_REGS; i++)
 			writel_relaxed(t->lin_regs[i],
 				       vfe->base + VFE_LINEAR_CFG + i * 4);
-		vfe_dmi_upload_lut(vfe, DMI_RAM_SEL_LINEAR_BANK0,
-				   t->lin_dmi, VFE_PIX_TUNING_LIN_DMI);
+		vfe_dmi_upload_linear_lut(vfe, DMI_RAM_SEL_LINEAR_BANK0,
+					  t->lin_dmi,
+					  VFE_PIX_TUNING_LIN_DMI);
+		/* also load bank 1 (stock alternates banks every frame) */
+		vfe_dmi_upload_linear_lut(vfe, DMI_RAM_SEL_LINEAR_BANK1,
+					  t->lin_dmi,
+					  VFE_PIX_TUNING_LIN_DMI);
 		have_lin = true;
 		dev_info(vfe->camss->dev,
-			 "VFE%d PIX linearization enabled: regs 0x%x..0x%x dmi 0x%x..0x%x\n",
-			 vfe->id, readl_relaxed(vfe->base + VFE_LINEAR_CFG),
+			 "VFE%d PIX linearization enabled: entries=%d regs 0x%x..0x%x dmi 0x%x..0x%x\n",
+			 vfe->id, VFE_PIX_TUNING_LIN_DMI / 2,
+			 readl_relaxed(vfe->base + VFE_LINEAR_CFG),
 			 readl_relaxed(vfe->base + VFE_LINEAR_CFG +
 				       (VFE_PIX_TUNING_LIN_REGS - 1) * 4),
 			 readl_relaxed(vfe->base + VFE_DMI_CFG),
@@ -552,7 +604,7 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 		       pix_lens_en_extra, vfe->base + VFE_MODULE_EN);
 	dev_info(vfe->camss->dev, "VFE%d PIX module_en=0x%08x\n",
 		 vfe->id, readl_relaxed(vfe->base + VFE_MODULE_EN));
-	writel_relaxed(0x00000000, vfe->base + VFE_MODULE_STATS);
+	writel_relaxed(pix_stats_en, vfe->base + VFE_MODULE_STATS);
 	writel_relaxed(pix_color_en ? pix_color_en : 0x0000000a,
 		       vfe->base + VFE_MODULE_COLOR);
 	writel_relaxed(pix_zoom_en ? pix_zoom_en : 0x00000019,
@@ -669,6 +721,16 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 		u32 cc[9];
 		int have_cc = (pix_cc_matrix_nr >= 9);
 		int oh, ih;
+
+		/* all-zero array means "unset" -> identity, not black */
+		if (have_cc) {
+			int nz = 0;
+
+			for (i = 0; i < 9; i++)
+				nz |= pix_cc_matrix[i];
+			if (!nz)
+				have_cc = 0;
+		}
 
 		for (oh = 0; oh < 3; oh++)
 			for (ih = 0; ih < 3; ih++)
