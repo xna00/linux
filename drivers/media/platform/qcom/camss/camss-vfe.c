@@ -1150,9 +1150,17 @@ static int vfe_set_clock_rates(struct vfe_device *vfe)
 					break;
 
 			if (j == clock->nfreqs) {
-				dev_err(dev,
-					"Pixel clock is too high for VFE");
-				return -EINVAL;
+				if (is_core) {
+					dev_err(dev,
+						"Pixel clock is too high for VFE");
+					return -EINVAL;
+				}
+				dev_warn(dev,
+					 "VFE%d clock %s: pixel rate %llu too high, clamp to %u\n",
+					 vfe->id, clock->name,
+					 (unsigned long long)min_rate,
+					 clock->freq[clock->nfreqs - 1]);
+				j = clock->nfreqs - 1;
 			}
 
 			/* if sensor pixel clock is not available */
@@ -1231,6 +1239,16 @@ static int vfe_check_clock_rates(struct vfe_device *vfe)
 			}
 
 			camss_add_clock_margin(&min_rate);
+
+			if (!is_core &&
+			    min_rate > clock->freq[clock->nfreqs - 1]) {
+				dev_warn(vfe->camss->dev,
+					 "VFE%d clock %s: pixel rate %llu too high, clamp to %u\n",
+					 vfe->id, clock->name,
+					 (unsigned long long)min_rate,
+					 clock->freq[clock->nfreqs - 1]);
+				min_rate = clock->freq[clock->nfreqs - 1];
+			}
 
 			rate = clk_get_rate(clock->clk);
 			if (rate < min_rate)
