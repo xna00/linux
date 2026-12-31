@@ -2730,6 +2730,30 @@ static int fastrpc_init_reserved_mem(struct fastrpc_channel_ctx *cctx,
 	if (!cctx->vmcount)
 		return 0;
 
+	/*
+	 * [crux] The bootloader/downstream already hands fastrpc-mem to the
+	 * DSP VMs on this SoC; asking SCM to move it from HLOS again returns
+	 * -EINVAL.  Like the 7.3 device tree driver, keep probing after that
+	 * warning, and remember a successful assign so a DSP restart (glink
+	 * re-probe) does not retry the move.
+	 */
+	if (domain_id == SDSP_DOMAIN_ID || domain_id == ADSP_DOMAIN_ID) {
+		static phys_addr_t dsp_assigned;
+
+		if (dsp_assigned == res.start)
+			return 0;
+
+		src_perms = BIT(QCOM_SCM_VMID_HLOS);
+		err = qcom_scm_assign_mem(res.start, resource_size(&res),
+					  &src_perms, cctx->vmperms,
+					  cctx->vmcount);
+		if (err)
+			dev_warn(rdev, "assign memory to DSP failed: %d\n", err);
+		else
+			dsp_assigned = res.start;
+		return 0;
+	}
+
 	src_perms = BIT(QCOM_SCM_VMID_HLOS);
 	return qcom_scm_assign_mem(res.start, resource_size(&res), &src_perms,
 				  cctx->vmperms, cctx->vmcount);
