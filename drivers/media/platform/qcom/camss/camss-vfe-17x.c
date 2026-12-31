@@ -194,6 +194,52 @@ module_param(pix_tuning_fw, charp, 0644);
 MODULE_PARM_DESC(pix_tuning_fw,
 		 "Firmware file with parsed Chromatix ISP tuning (CTUN blob)");
 
+/*
+ * Runtime 3A hooks. The white balance module (WB12) gains are G/B/R in
+ * Q7 (128 = 1.0, 12-bit max 4095) and are read at every stream start, so
+ * userspace can run an AWB/AE loop by writing the sysfs parameter and
+ * restarting the stream. Zero means "keep the tuning/default values".
+ */
+static int pix_wb_gains[3];
+static int pix_wb_gains_nr;
+module_param_array(pix_wb_gains, int, &pix_wb_gains_nr, 0644);
+MODULE_PARM_DESC(pix_wb_gains,
+		 "WB12 gains G,B,R in Q7 (128=1.0); zero keeps default");
+
+static unsigned int pix_lens_en_extra;
+module_param(pix_lens_en_extra, uint, 0644);
+MODULE_PARM_DESC(pix_lens_en_extra,
+		 "Extra bits ORed into the lens module enable register (debug)");
+
+static unsigned int pix_color_en;
+module_param(pix_color_en, uint, 0644);
+MODULE_PARM_DESC(pix_color_en,
+		 "Color module enable register value (0 keeps default 0xa)");
+
+static unsigned int pix_zoom_en;
+module_param(pix_zoom_en, uint, 0644);
+MODULE_PARM_DESC(pix_zoom_en,
+		 "Frame/zoom module enable register value (0 keeps default 0x19)");
+
+static unsigned int pix_wb_raw[4];
+static int pix_wb_raw_nr;
+module_param_array(pix_wb_raw, uint, &pix_wb_raw_nr, 0644);
+MODULE_PARM_DESC(pix_wb_raw,
+		 "Raw WB12 words 0..3 (overrides pix_wb_gains when 4 given)");
+
+/*
+ * Color correction matrix (CC12): 9 Q7 coefficients (128 = 1.0, 12-bit
+ * signed) in RGB row-major order (input format of Chromatix CC12).
+ * VFE175 stores the matrix in G,B,R channel order on both axes (verified
+ * on hardware with single-coefficient matrices), so the driver permutes
+ * RGB -> (G,B,R) before writing. Default is identity.
+ */
+static int pix_cc_matrix[9];
+static int pix_cc_matrix_nr;
+module_param_array(pix_cc_matrix, int, &pix_cc_matrix_nr, 0644);
+MODULE_PARM_DESC(pix_cc_matrix,
+		 "CC12 3x3 matrix in Q7 (RGB row-major); zero keeps identity");
+
 static struct vfe_pix_tuning *vfe_pix_load_tuning(struct vfe_device *vfe)
 {
 	const struct firmware *fw;
@@ -502,13 +548,22 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 	 * COLOR_EN: COLOR_CORRECT(1) + RGB_LUT(3).
 	 * ZOOM_EN: Y_SCALER(0) + UV_SCALER(3) + Y_CROP(4).
 	 */
-	writel_relaxed(have_lin ? 0x00000c06 : 0x00000c04,
-		       vfe->base + VFE_MODULE_EN);
+	writel_relaxed((have_lin ? 0x00000c06 : 0x00000c04) | BIT(7) |
+		       pix_lens_en_extra, vfe->base + VFE_MODULE_EN);
 	dev_info(vfe->camss->dev, "VFE%d PIX module_en=0x%08x\n",
 		 vfe->id, readl_relaxed(vfe->base + VFE_MODULE_EN));
 	writel_relaxed(0x00000000, vfe->base + VFE_MODULE_STATS);
-	writel_relaxed(0x0000000a, vfe->base + VFE_MODULE_COLOR);
-	writel_relaxed(0x00000019, vfe->base + VFE_MODULE_ZOOM);
+	writel_relaxed(pix_color_en ? pix_color_en : 0x0000000a,
+		       vfe->base + VFE_MODULE_COLOR);
+	writel_relaxed(pix_zoom_en ? pix_zoom_en : 0x00000019,
+		       vfe->base + VFE_MODULE_ZOOM);
+	dev_info(vfe->camss->dev,
+		 "VFE%d PIX module_en=0x%08x stats=0x%08x color=0x%08x zoom=0x%08x\n",
+		 vfe->id,
+		 readl_relaxed(vfe->base + VFE_MODULE_EN),
+		 readl_relaxed(vfe->base + VFE_MODULE_STATS),
+		 readl_relaxed(vfe->base + VFE_MODULE_COLOR),
+		 readl_relaxed(vfe->base + VFE_MODULE_ZOOM));
 	writel_relaxed(0x00000000, vfe->base + VFE_ROUND_CLAMP_CFG);
 
 	/*
@@ -547,11 +602,33 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 		 readl_relaxed(vfe->base + VFE_DEMUX_CFG + 0x14),
 		 readl_relaxed(vfe->base + VFE_DEMUX_CFG + 0x18));
 
-	/* White balance: unity */
-	writel_relaxed(0x00800080, vfe->base + VFE_WB_CFG + 0x00);
-	writel_relaxed(0x00000080, vfe->base + VFE_WB_CFG + 0x04);
-	writel_relaxed(0x00000000, vfe->base + VFE_WB_CFG + 0x08);
-	writel_relaxed(0x00000000, vfe->base + VFE_WB_CFG + 0x0c);
+	/* White balance: WB12 gains, G/B in word0 and R in word1 (Q7). */
+	{
+		u32 g = 0x80, b = 0x80, r = 0x80;
+
+		if (pix_wb_gains_nr >= 3 &&
+		    (pix_wb_gains[0] || pix_wb_gains[1] || pix_wb_gains[2])) {
+			g = clamp_t(int, pix_wb_gains[0], 1, 0xfff);
+			b = clamp_t(int, pix_wb_gains[1], 1, 0xfff);
+			r = clamp_t(int, pix_wb_gains[2], 1, 0xfff);
+		}
+		if (pix_wb_raw_nr >= 4) {
+			for (i = 0; i < 4; i++)
+				writel_relaxed(pix_wb_raw[i],
+					       vfe->base + VFE_WB_CFG + i * 4);
+		} else {
+			writel_relaxed(g | (b << 16),
+				       vfe->base + VFE_WB_CFG + 0x00);
+			writel_relaxed(r, vfe->base + VFE_WB_CFG + 0x04);
+			writel_relaxed(0x00000000, vfe->base + VFE_WB_CFG + 0x08);
+			writel_relaxed(0x00000000, vfe->base + VFE_WB_CFG + 0x0c);
+		}
+		dev_info(vfe->camss->dev,
+			 "VFE%d PIX wb12 G/B/R=0x%x/0x%x/0x%x regs=%08x %08x\n",
+			 vfe->id, g, b, r,
+			 readl_relaxed(vfe->base + VFE_WB_CFG + 0x00),
+			 readl_relaxed(vfe->base + VFE_WB_CFG + 0x04));
+	}
 
 	/*
 	 * Black level (BLS12, 0x6b0, 3 words): from tuning when available
@@ -580,16 +657,36 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 	writel_relaxed(0x00008000, vfe->base + VFE_DEMOSAIC_CFG1);
 	writel_relaxed(0x08000066, vfe->base + VFE_DEMOSAIC_CFG1 + 0x04);
 
-	/* Color correction: identity matrix (Q/128) */
-	writel_relaxed(0x00000080, vfe->base + VFE_CC_CFG + 0x00);
-	writel_relaxed(0x00000000, vfe->base + VFE_CC_CFG + 0x04);
-	writel_relaxed(0x00000000, vfe->base + VFE_CC_CFG + 0x08);
-	writel_relaxed(0x00000000, vfe->base + VFE_CC_CFG + 0x0c);
-	writel_relaxed(0x00000080, vfe->base + VFE_CC_CFG + 0x10);
-	writel_relaxed(0x00000000, vfe->base + VFE_CC_CFG + 0x14);
-	writel_relaxed(0x00000000, vfe->base + VFE_CC_CFG + 0x18);
-	writel_relaxed(0x00000000, vfe->base + VFE_CC_CFG + 0x1c);
-	writel_relaxed(0x00000080, vfe->base + VFE_CC_CFG + 0x20);
+	/*
+	 * Color correction: identity matrix, Q7 (0x80 = 1.0) in the low
+	 * 12-bit field and duplicated in the high 16-bit field, matching
+	 * stock CamX IFECC12 (0x00800080 at 0x760/0x770/0x780). The
+	 * hardware matrix is in G,B,R order (rows and columns); input is
+	 * RGB row-major, so permute with {G=1, B=2, R=0}.
+	 */
+	{
+		static const int cc_perm[3] = { 1, 2, 0 };
+		u32 cc[9];
+		int have_cc = (pix_cc_matrix_nr >= 9);
+		int oh, ih;
+
+		for (oh = 0; oh < 3; oh++)
+			for (ih = 0; ih < 3; ih++)
+				cc[oh * 3 + ih] = have_cc ?
+					(pix_cc_matrix[cc_perm[oh] * 3 +
+						       cc_perm[ih]] & 0xfff) :
+					((oh == ih) ? 0x80 : 0);
+		for (i = 0; i < 9; i++)
+			writel_relaxed(cc[i] | (cc[i] << 16),
+				       vfe->base + VFE_CC_CFG + i * 4);
+		for (i = 9; i < 13; i++)
+			writel_relaxed(0, vfe->base + VFE_CC_CFG + i * 4);
+		dev_info(vfe->camss->dev,
+			 "VFE%d PIX cc12 %s hw(G,B,R)=%x %x %x / %x %x %x / %x %x %x\n",
+			 vfe->id, have_cc ? "custom" : "identity",
+			 cc[0], cc[1], cc[2], cc[3], cc[4], cc[5], cc[6], cc[7],
+			 cc[8]);
+	}
 
 	/* YUV conversion: BT.601 matrix from openpilot */
 	writel_relaxed(0x00680208, vfe->base + VFE_YUV_CFG + 0x00);
