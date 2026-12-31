@@ -165,13 +165,19 @@
 #define		DMI_RAM_SEL_LINEAR_BANK0	9
 #define		DMI_RAM_SEL_LINEAR_BANK1	10
 
+/* Lens shading correction (LSC34) */
+#define VFE_LSC_CFG				(0x6bc)
+#define VFE_LSC_REGS				11
+#define		DMI_RAM_SEL_LSC0_BANK0		14
+#define		DMI_RAM_SEL_LSC1_BANK0		15
+
 /*
  * Parsed Chromatix ISP tuning ("CTUN" blob produced by tools/cam-tuned.js
  * from com.qti.tuned.*.bin). All register values are already in the exact
  * format CamX IFELinearization33/IFEGamma16 program into VFE175.
  */
 #define VFE_PIX_TUNING_MAGIC		0x4e555443 /* 'CTUN' */
-#define VFE_PIX_TUNING_VERSION		2
+#define VFE_PIX_TUNING_VERSION		3
 #define VFE_PIX_TUNING_LIN_REGS		33
 #define VFE_PIX_TUNING_LIN_DMI		72
 #define VFE_PIX_TUNING_GAMMA_PTS		64
@@ -179,14 +185,19 @@
 #define VFE_PIX_TUNING_SIZE_V1		(8 + (VFE_PIX_TUNING_LIN_REGS + \
 					      VFE_PIX_TUNING_LIN_DMI + \
 					      3 * VFE_PIX_TUNING_GAMMA_PTS) * 4)
-#define VFE_PIX_TUNING_SIZE		(VFE_PIX_TUNING_SIZE_V1 + \
+#define VFE_PIX_TUNING_SIZE_V2		(VFE_PIX_TUNING_SIZE_V1 + \
 					 VFE_PIX_TUNING_BLS_REGS * 4)
+#define VFE_PIX_TUNING_LSC_WORDS	446 /* 4 trig + 221 + 221 */
+#define VFE_PIX_TUNING_LSC_BYTES	(VFE_PIX_TUNING_LSC_WORDS * 4)
+#define VFE_PIX_TUNING_SIZE		(VFE_PIX_TUNING_SIZE_V2 + 4)
 
 struct vfe_pix_tuning {
 	u32 lin_regs[VFE_PIX_TUNING_LIN_REGS];
 	u32 lin_dmi[VFE_PIX_TUNING_LIN_DMI];
 	u32 gamma[3][VFE_PIX_TUNING_GAMMA_PTS];
 	u32 bls_cfg[VFE_PIX_TUNING_BLS_REGS];
+	u32 lsc_count;
+	u32 *lsc_blocks;
 };
 
 static char *pix_tuning_fw;
@@ -266,6 +277,23 @@ static unsigned int pix_stats_en;
 module_param(pix_stats_en, uint, 0644);
 MODULE_PARM_DESC(pix_stats_en, "STATS module enable register value (0 keeps 0)");
 
+static unsigned int pix_lsc_enable = 1;
+module_param(pix_lsc_enable, uint, 0644);
+MODULE_PARM_DESC(pix_lsc_enable, "Enable LSC34 module when tuning present (0/1)");
+
+static int pix_lsc_block;
+module_param(pix_lsc_block, int, 0644);
+MODULE_PARM_DESC(pix_lsc_block,
+		 "LSC34 tuning block index (lens position/CCT/LED); 0 = first");
+
+static void vfe_pix_free_tuning(struct vfe_pix_tuning *t)
+{
+	if (!t)
+		return;
+	kfree(t->lsc_blocks);
+	kfree(t);
+}
+
 static struct vfe_pix_tuning *vfe_pix_load_tuning(struct vfe_device *vfe)
 {
 	const struct firmware *fw;
@@ -296,7 +324,8 @@ static struct vfe_pix_tuning *vfe_pix_load_tuning(struct vfe_device *vfe)
 		goto err_release;
 	}
 	if (fw->size < (version == 1 ? VFE_PIX_TUNING_SIZE_V1 :
-					VFE_PIX_TUNING_SIZE)) {
+			version == 2 ? VFE_PIX_TUNING_SIZE_V2 :
+				       VFE_PIX_TUNING_SIZE)) {
 		dev_warn(vfe->camss->dev,
 			 "VFE%d PIX tuning: %s too small (%zu, version %u)\n",
 			 vfe->id, pix_tuning_fw, fw->size, version);
@@ -313,8 +342,31 @@ static struct vfe_pix_tuning *vfe_pix_load_tuning(struct vfe_device *vfe)
 	p += VFE_PIX_TUNING_LIN_DMI;
 	memcpy(t->gamma, p, sizeof(t->gamma));
 	p += 3 * VFE_PIX_TUNING_GAMMA_PTS;
-	if (version >= 2)
+	if (version >= 2) {
 		memcpy(t->bls_cfg, p, sizeof(t->bls_cfg));
+		p += VFE_PIX_TUNING_BLS_REGS;
+	}
+
+	if (version >= 3) {
+		u32 lsc_count = le32_to_cpup(p++);
+
+		if (lsc_count > 256 ||
+		    fw->size < VFE_PIX_TUNING_SIZE +
+			       (size_t)lsc_count * VFE_PIX_TUNING_LSC_BYTES) {
+			dev_warn(vfe->camss->dev,
+				 "VFE%d PIX tuning: bad LSC block count %u (fw %zu)\n",
+				 vfe->id, lsc_count, fw->size);
+			goto err_free;
+		}
+		if (lsc_count) {
+			t->lsc_blocks = kmemdup(p, lsc_count *
+						VFE_PIX_TUNING_LSC_BYTES,
+						GFP_KERNEL);
+			if (!t->lsc_blocks)
+				goto err_free;
+			t->lsc_count = lsc_count;
+		}
+	}
 
 	dev_info(vfe->camss->dev,
 		 "VFE%d PIX tuning loaded from %s v%u: lin_regs[0..3]=%08x %08x %08x %08x lin_dmi[0..3]=%08x %08x %08x %08x gamma_g[0,63]=%08x %08x gamma_b[0,63]=%08x %08x gamma_r[0,63]=%08x %08x bls=%08x %08x %08x\n",
@@ -326,9 +378,15 @@ static struct vfe_pix_tuning *vfe_pix_load_tuning(struct vfe_device *vfe)
 		 t->gamma[2][0], t->gamma[2][63],
 		 t->bls_cfg[0], t->bls_cfg[1], t->bls_cfg[2]);
 
+	dev_info(vfe->camss->dev,
+		 "VFE%d PIX tuning LSC: blocks=%u lsc_blk=%d\n",
+		 vfe->id, t->lsc_count, pix_lsc_block);
+
 	release_firmware(fw);
 	return t;
 
+err_free:
+	vfe_pix_free_tuning(t);
 err_release:
 	release_firmware(fw);
 	return NULL;
@@ -541,6 +599,7 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 	u8 wm_uv = line->output.wm_idx[1];
 	struct vfe_pix_tuning *t;
 	bool have_lin = false;
+	bool have_lsc = false;
 	int i;
 
 	dev_info(vfe->camss->dev,
@@ -553,7 +612,7 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 		 pix->plane_fmt[0].bytesperline, pattern, wm_y, wm_uv);
 
 	t = vfe_pix_load_tuning(vfe);
-	kfree(vfe->pix_tuning);
+	vfe_pix_free_tuning(vfe->pix_tuning);
 	vfe->pix_tuning = t;
 
 	/* Force clocks on for all ISP module groups. */
@@ -594,14 +653,49 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 	}
 
 	/*
+	 * Lens shading correction (LSC34, module bit 8). The 11-word
+	 * register block and the 17x13 mesh packing were verified against
+	 * the stock CamX capture (0x6bc = 0x0b3c0000 0x007d007d ...).
+	 * Each DMI table holds 221 u32 entries packing two 13-bit channel
+	 * meshes (sel14 = R | Gr<<13, sel15 = B | Gb<<13).
+	 */
+	if (t && pix_lsc_enable && t->lsc_count) {
+		static const u32 lsc_regs[VFE_LSC_REGS] = {
+			0x0b3c0000, 0x007d007d, 0x4410403e, 0x0410403e,
+			0x007d007d, 0x4410403e, 0x0410403e, 0x18618000,
+			0x00006008, 0x18618000, 0x00006008,
+		};
+		u32 blk = pix_lsc_block;
+		const u32 *b;
+
+		if (blk >= t->lsc_count)
+			blk = 0;
+		b = t->lsc_blocks + blk * VFE_PIX_TUNING_LSC_WORDS;
+		for (i = 0; i < VFE_LSC_REGS; i++)
+			writel_relaxed(lsc_regs[i],
+				       vfe->base + VFE_LSC_CFG + i * 4);
+		vfe_dmi_upload_lut(vfe, DMI_RAM_SEL_LSC0_BANK0,
+				   b + 4, 221);
+		vfe_dmi_upload_lut(vfe, DMI_RAM_SEL_LSC1_BANK0,
+				   b + 4 + 221, 221);
+		have_lsc = true;
+		dev_info(vfe->camss->dev,
+			 "VFE%d PIX lsc34 block=%u/%u trig=%08x %08x %08x %08x sel14[0]=%08x sel15[0]=%08x dmi_addr=0x%x\n",
+			 vfe->id, blk, t->lsc_count,
+			 b[0], b[1], b[2], b[3], b[4], b[225],
+			 readl_relaxed(vfe->base + VFE_DMI_ADDR));
+	}
+
+	/*
 	 * Module enables.
 	 * LENS_EN: DEMUX(2) + DEMO(10) + BLACK_LEVEL(11) + LINEARIZATION(1
-	 *   when LUT is loaded).
+	 *   when LUT is loaded) + LSC34(8 when mesh is loaded).
 	 * COLOR_EN: COLOR_CORRECT(1) + RGB_LUT(3).
 	 * ZOOM_EN: Y_SCALER(0) + UV_SCALER(3) + Y_CROP(4).
 	 */
 	writel_relaxed((have_lin ? 0x00000c06 : 0x00000c04) | BIT(7) |
-		       pix_lens_en_extra, vfe->base + VFE_MODULE_EN);
+		       (have_lsc ? BIT(8) : 0) | pix_lens_en_extra,
+		       vfe->base + VFE_MODULE_EN);
 	dev_info(vfe->camss->dev, "VFE%d PIX module_en=0x%08x\n",
 		 vfe->id, readl_relaxed(vfe->base + VFE_MODULE_EN));
 	writel_relaxed(pix_stats_en, vfe->base + VFE_MODULE_STATS);
