@@ -97,6 +97,7 @@ struct vfe_line {
 };
 
 struct vfe_device;
+struct vfe_pix_tuning;
 
 struct vfe_hw_ops {
 	void (*enable_irq)(struct vfe_device *vfe);
@@ -169,6 +170,8 @@ struct vfe_device {
 	struct camss_video_ops video_ops;
 	struct device *genpd;
 	struct device_link *genpd_link;
+	/* Parsed Chromatix ISP tuning for the PIX path (optional) */
+	struct vfe_pix_tuning *pix_tuning;
 };
 
 struct camss_subdev_resources;

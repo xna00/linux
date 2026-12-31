@@ -7,9 +7,11 @@
  * Copyright (C) 2020-2021 Linaro Ltd.
  */
 
+#include <linux/firmware.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/string.h>
 
 #include "camss.h"
 #include "camss-vfe.h"
@@ -160,6 +162,105 @@
 /* Linearization */
 #define VFE_LINEAR_CFG				(0x4dc)
 #define VFE_LINEAR_PTS				(0x4e0)
+#define		DMI_RAM_SEL_LINEAR_BANK0	9
+#define		DMI_RAM_SEL_LINEAR_BANK1	10
+
+/*
+ * Parsed Chromatix ISP tuning ("CTUN" blob produced by tools/cam-tuned.js
+ * from com.qti.tuned.*.bin). All register values are already in the exact
+ * format CamX IFELinearization33/IFEGamma16 program into VFE175.
+ */
+#define VFE_PIX_TUNING_MAGIC		0x4e555443 /* 'CTUN' */
+#define VFE_PIX_TUNING_VERSION		2
+#define VFE_PIX_TUNING_LIN_REGS		33
+#define VFE_PIX_TUNING_LIN_DMI		72
+#define VFE_PIX_TUNING_GAMMA_PTS		64
+#define VFE_PIX_TUNING_BLS_REGS		3
+#define VFE_PIX_TUNING_SIZE_V1		(8 + (VFE_PIX_TUNING_LIN_REGS + \
+					      VFE_PIX_TUNING_LIN_DMI + \
+					      3 * VFE_PIX_TUNING_GAMMA_PTS) * 4)
+#define VFE_PIX_TUNING_SIZE		(VFE_PIX_TUNING_SIZE_V1 + \
+					 VFE_PIX_TUNING_BLS_REGS * 4)
+
+struct vfe_pix_tuning {
+	u32 lin_regs[VFE_PIX_TUNING_LIN_REGS];
+	u32 lin_dmi[VFE_PIX_TUNING_LIN_DMI];
+	u32 gamma[3][VFE_PIX_TUNING_GAMMA_PTS];
+	u32 bls_cfg[VFE_PIX_TUNING_BLS_REGS];
+};
+
+static char *pix_tuning_fw;
+module_param(pix_tuning_fw, charp, 0644);
+MODULE_PARM_DESC(pix_tuning_fw,
+		 "Firmware file with parsed Chromatix ISP tuning (CTUN blob)");
+
+static struct vfe_pix_tuning *vfe_pix_load_tuning(struct vfe_device *vfe)
+{
+	const struct firmware *fw;
+	struct vfe_pix_tuning *t;
+	const __le32 *p;
+	u32 magic, version;
+	int ret;
+
+	if (!pix_tuning_fw || !*pix_tuning_fw)
+		return NULL;
+
+	ret = request_firmware(&fw, pix_tuning_fw, vfe->camss->dev);
+	if (ret) {
+		dev_warn(vfe->camss->dev,
+			 "VFE%d PIX tuning: request_firmware(%s) failed: %d\n",
+			 vfe->id, pix_tuning_fw, ret);
+		return NULL;
+	}
+
+	p = (const __le32 *)fw->data;
+	magic = le32_to_cpup(p++);
+	version = le32_to_cpup(p++);
+	if (magic != VFE_PIX_TUNING_MAGIC ||
+	    (version != 1 && version != VFE_PIX_TUNING_VERSION)) {
+		dev_warn(vfe->camss->dev,
+			 "VFE%d PIX tuning: bad header magic=0x%x version=%u\n",
+			 vfe->id, magic, version);
+		goto err_release;
+	}
+	if (fw->size < (version == 1 ? VFE_PIX_TUNING_SIZE_V1 :
+					VFE_PIX_TUNING_SIZE)) {
+		dev_warn(vfe->camss->dev,
+			 "VFE%d PIX tuning: %s too small (%zu, version %u)\n",
+			 vfe->id, pix_tuning_fw, fw->size, version);
+		goto err_release;
+	}
+
+	t = kzalloc(sizeof(*t), GFP_KERNEL);
+	if (!t)
+		goto err_release;
+
+	memcpy(t->lin_regs, p, sizeof(t->lin_regs));
+	p += VFE_PIX_TUNING_LIN_REGS;
+	memcpy(t->lin_dmi, p, sizeof(t->lin_dmi));
+	p += VFE_PIX_TUNING_LIN_DMI;
+	memcpy(t->gamma, p, sizeof(t->gamma));
+	p += 3 * VFE_PIX_TUNING_GAMMA_PTS;
+	if (version >= 2)
+		memcpy(t->bls_cfg, p, sizeof(t->bls_cfg));
+
+	dev_info(vfe->camss->dev,
+		 "VFE%d PIX tuning loaded from %s v%u: lin_regs[0..3]=%08x %08x %08x %08x lin_dmi[0..3]=%08x %08x %08x %08x gamma_g[0,63]=%08x %08x gamma_b[0,63]=%08x %08x gamma_r[0,63]=%08x %08x bls=%08x %08x %08x\n",
+		 vfe->id, pix_tuning_fw, version,
+		 t->lin_regs[0], t->lin_regs[1], t->lin_regs[2], t->lin_regs[3],
+		 t->lin_dmi[0], t->lin_dmi[1], t->lin_dmi[2], t->lin_dmi[3],
+		 t->gamma[0][0], t->gamma[0][63],
+		 t->gamma[1][0], t->gamma[1][63],
+		 t->gamma[2][0], t->gamma[2][63],
+		 t->bls_cfg[0], t->bls_cfg[1], t->bls_cfg[2]);
+
+	release_firmware(fw);
+	return t;
+
+err_release:
+	release_firmware(fw);
+	return NULL;
+}
 
 /* BUS composite groups (VFE 175: 0x2010 + 4*n) */
 #define VFE_BUS_COMP_GROUP(n)			(0x2010 + (n) * 4)
@@ -346,6 +447,9 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 	u32 gamma[64];
 	u8 wm_y = line->output.wm_idx[0];
 	u8 wm_uv = line->output.wm_idx[1];
+	struct vfe_pix_tuning *t;
+	bool have_lin = false;
+	int i;
 
 	dev_info(vfe->camss->dev,
 		 "VFE%d PIX cfg: in=%ux%u code=0x%x out=%ux%u fourcc=%c%c%c%c bpl=%u pattern=%u wm=%u/%u\n",
@@ -355,6 +459,10 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 		 (pix->pixelformat >> 16) & 0xff,
 		 (pix->pixelformat >> 24) & 0xff,
 		 pix->plane_fmt[0].bytesperline, pattern, wm_y, wm_uv);
+
+	t = vfe_pix_load_tuning(vfe);
+	kfree(vfe->pix_tuning);
+	vfe->pix_tuning = t;
 
 	/* Force clocks on for all ISP module groups. */
 	writel_relaxed(0xffffffff, vfe->base + 0x02c);
@@ -367,25 +475,54 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 	writel_relaxed(pattern, vfe->base + VFE_CORE_CFG);
 
 	/*
+	 * Linearization (module bit 1). Needs its DMI LUT (sel 9) loaded
+	 * before the module is enabled, otherwise the uninitialized LUT
+	 * saturates the pipeline. Only enable when tuning data is present.
+	 */
+	if (t) {
+		for (i = 0; i < VFE_PIX_TUNING_LIN_REGS; i++)
+			writel_relaxed(t->lin_regs[i],
+				       vfe->base + VFE_LINEAR_CFG + i * 4);
+		vfe_dmi_upload_lut(vfe, DMI_RAM_SEL_LINEAR_BANK0,
+				   t->lin_dmi, VFE_PIX_TUNING_LIN_DMI);
+		have_lin = true;
+		dev_info(vfe->camss->dev,
+			 "VFE%d PIX linearization enabled: regs 0x%x..0x%x dmi 0x%x..0x%x\n",
+			 vfe->id, readl_relaxed(vfe->base + VFE_LINEAR_CFG),
+			 readl_relaxed(vfe->base + VFE_LINEAR_CFG +
+				       (VFE_PIX_TUNING_LIN_REGS - 1) * 4),
+			 readl_relaxed(vfe->base + VFE_DMI_CFG),
+			 readl_relaxed(vfe->base + VFE_DMI_ADDR));
+	}
+
+	/*
 	 * Module enables.
-	 * LENS_EN: DEMUX(2) + DEMO(10) + BLACK_LEVEL(11), linearization off.
-	 *   (Bit 1 is linearization; only enable it when its DMI LUT is loaded,
-	 *   otherwise the uninitialized LUT saturates the pipeline.)
+	 * LENS_EN: DEMUX(2) + DEMO(10) + BLACK_LEVEL(11) + LINEARIZATION(1
+	 *   when LUT is loaded).
 	 * COLOR_EN: COLOR_CORRECT(1) + RGB_LUT(3).
 	 * ZOOM_EN: Y_SCALER(0) + UV_SCALER(3) + Y_CROP(4).
 	 */
-	writel_relaxed(0x00000c04, vfe->base + VFE_MODULE_EN);
+	writel_relaxed(have_lin ? 0x00000c06 : 0x00000c04,
+		       vfe->base + VFE_MODULE_EN);
+	dev_info(vfe->camss->dev, "VFE%d PIX module_en=0x%08x\n",
+		 vfe->id, readl_relaxed(vfe->base + VFE_MODULE_EN));
 	writel_relaxed(0x00000000, vfe->base + VFE_MODULE_STATS);
 	writel_relaxed(0x0000000a, vfe->base + VFE_MODULE_COLOR);
 	writel_relaxed(0x00000019, vfe->base + VFE_MODULE_ZOOM);
 	writel_relaxed(0x00000000, vfe->base + VFE_ROUND_CLAMP_CFG);
 
-	/* Demux configuration. The last two words select the Bayer phase. */
-	writel_relaxed(0x00000001, vfe->base + VFE_DEMUX_CFG + 0x00);
-	writel_relaxed(0x04440444, vfe->base + VFE_DEMUX_CFG + 0x04);
-	writel_relaxed(0x04450445, vfe->base + VFE_DEMUX_CFG + 0x08);
-	writel_relaxed(0x04440444, vfe->base + VFE_DEMUX_CFG + 0x0c);
-	writel_relaxed(0x04450445, vfe->base + VFE_DEMUX_CFG + 0x10);
+	/*
+	 * Demux configuration.
+	 * word0 = (blackLevelIn << 20) | (blackLevelIn << 4) | 1 with
+	 * blackLevelIn = 0x3c0 (60.0 in Q4) -> 0x3c003c01 (stock HAL).
+	 * word1..4 = 4 channel gains, (odd << 16) | even, Q10 (0x400 = 1.0).
+	 * word5/6 select the Bayer phase (even/odd).
+	 */
+	writel_relaxed(0x3c003c01, vfe->base + VFE_DEMUX_CFG + 0x00);
+	writel_relaxed(0x04000400, vfe->base + VFE_DEMUX_CFG + 0x04);
+	writel_relaxed(0x04000400, vfe->base + VFE_DEMUX_CFG + 0x08);
+	writel_relaxed(0x04000400, vfe->base + VFE_DEMUX_CFG + 0x0c);
+	writel_relaxed(0x04000400, vfe->base + VFE_DEMUX_CFG + 0x10);
 	switch (pattern) {
 	case 0: /* RGGB: HAL writes even=0xc9, odd=0xac */
 		writel_relaxed(0x000000c9, vfe->base + VFE_DEMUX_CFG + 0x14);
@@ -416,10 +553,27 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 	writel_relaxed(0x00000000, vfe->base + VFE_WB_CFG + 0x08);
 	writel_relaxed(0x00000000, vfe->base + VFE_WB_CFG + 0x0c);
 
-	/* Black level: scale 2048, offset 0 */
-	writel_relaxed(0x04000000, vfe->base + VFE_BLC_CFG + 0x00);
-	writel_relaxed(0x00000000, vfe->base + VFE_BLC_CFG + 0x04);
-	writel_relaxed(0x00000000, vfe->base + VFE_BLC_CFG + 0x08);
+	/*
+	 * Black level (BLS12, 0x6b0, 3 words): from tuning when available
+	 * (IMX586: 0x043f83c0, offset 960, scale 2175), else legacy
+	 * scale 2048 / offset 0.
+	 */
+	if (t && t->bls_cfg[0]) {
+		writel_relaxed(t->bls_cfg[0], vfe->base + VFE_BLC_CFG + 0x00);
+		writel_relaxed(t->bls_cfg[1], vfe->base + VFE_BLC_CFG + 0x04);
+		writel_relaxed(t->bls_cfg[2], vfe->base + VFE_BLC_CFG + 0x08);
+	} else {
+		writel_relaxed(0x04000000, vfe->base + VFE_BLC_CFG + 0x00);
+		writel_relaxed(0x00000000, vfe->base + VFE_BLC_CFG + 0x04);
+		writel_relaxed(0x00000000, vfe->base + VFE_BLC_CFG + 0x08);
+	}
+	dev_info(vfe->camss->dev,
+		 "VFE%d PIX bls12=%08x %08x %08x demux0=%08x\n",
+		 vfe->id,
+		 readl_relaxed(vfe->base + VFE_BLC_CFG + 0x00),
+		 readl_relaxed(vfe->base + VFE_BLC_CFG + 0x04),
+		 readl_relaxed(vfe->base + VFE_BLC_CFG + 0x08),
+		 readl_relaxed(vfe->base + VFE_DEMUX_CFG + 0x00));
 
 	/* Debayer */
 	writel_relaxed(0x00000100, vfe->base + VFE_DEMOSAIC_CFG);
@@ -513,17 +667,29 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 	writel_relaxed(in_w - 1, vfe->base + VFE_CAMIF_RAW_CROP_WIDTH);
 	writel_relaxed(in_h - 1, vfe->base + VFE_CAMIF_RAW_CROP_HEIGHT);
 
-	/* Linearization disabled */
-	writel_relaxed(0x00000000, vfe->base + VFE_LINEAR_CFG);
-
-	/* Gamma LUT on all 3 channels */
-	vfe_pix_gamma_lut(gamma, ARRAY_SIZE(gamma));
-	vfe_dmi_upload_lut(vfe, DMI_RAM_SEL_GLUT_CH0_BANK0,
-			   gamma, ARRAY_SIZE(gamma));
-	vfe_dmi_upload_lut(vfe, DMI_RAM_SEL_GLUT_CH1_BANK0,
-			   gamma, ARRAY_SIZE(gamma));
-	vfe_dmi_upload_lut(vfe, DMI_RAM_SEL_GLUT_CH2_BANK0,
-			   gamma, ARRAY_SIZE(gamma));
+	/* Gamma LUT on all 3 channels (sel 26 G, 28 B, 30 R) */
+	if (t) {
+		vfe_dmi_upload_lut(vfe, DMI_RAM_SEL_GLUT_CH0_BANK0,
+				   t->gamma[0], VFE_PIX_TUNING_GAMMA_PTS);
+		vfe_dmi_upload_lut(vfe, DMI_RAM_SEL_GLUT_CH1_BANK0,
+				   t->gamma[1], VFE_PIX_TUNING_GAMMA_PTS);
+		vfe_dmi_upload_lut(vfe, DMI_RAM_SEL_GLUT_CH2_BANK0,
+				   t->gamma[2], VFE_PIX_TUNING_GAMMA_PTS);
+		dev_info(vfe->camss->dev,
+			 "VFE%d PIX gamma from tuning: G[0]=0x%x G[63]=0x%x B[0]=0x%x B[63]=0x%x R[0]=0x%x R[63]=0x%x\n",
+			 vfe->id,
+			 t->gamma[0][0], t->gamma[0][63],
+			 t->gamma[1][0], t->gamma[1][63],
+			 t->gamma[2][0], t->gamma[2][63]);
+	} else {
+		vfe_pix_gamma_lut(gamma, ARRAY_SIZE(gamma));
+		vfe_dmi_upload_lut(vfe, DMI_RAM_SEL_GLUT_CH0_BANK0,
+				   gamma, ARRAY_SIZE(gamma));
+		vfe_dmi_upload_lut(vfe, DMI_RAM_SEL_GLUT_CH1_BANK0,
+				   gamma, ARRAY_SIZE(gamma));
+		vfe_dmi_upload_lut(vfe, DMI_RAM_SEL_GLUT_CH2_BANK0,
+				   gamma, ARRAY_SIZE(gamma));
+	}
 	writel_relaxed(0x00000000, vfe->base + VFE_GAMMA_CFG);
 
 	/* Composite group 0 groups Y and UV write masters. */
@@ -531,8 +697,10 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 		       vfe->base + VFE_BUS_COMP_GROUP(0));
 
 	dev_info(vfe->camss->dev,
-		 "VFE%d PIX cfg done: gamma[0]=0x%x gamma[63]=0x%x comp_mask=0x%lx\n",
-		 vfe->id, gamma[0], gamma[63],
+		 "VFE%d PIX cfg done: tuning=%s gamma[0]=0x%x gamma[63]=0x%x comp_mask=0x%lx\n",
+		 vfe->id, t ? pix_tuning_fw : "builtin",
+		 t ? t->gamma[0][0] : gamma[0],
+		 t ? t->gamma[0][63] : gamma[63],
 		 (unsigned long)(BIT(wm_y) | BIT(wm_uv)));
 
 	/* Ensure all register writes complete before reg_update */

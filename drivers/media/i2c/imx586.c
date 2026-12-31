@@ -853,7 +853,7 @@ static const struct imx586_mode imx586_supported_modes[] = {
 		.height		= 3000,
 		.hts_def	= 0x1EC0,
 		.vts_def	= 0x0C00,
-		/* V4L2 exposure is integration time in lines (VTS - SHR0). */
+		/* V4L2 exposure is integration time in lines (written to 0x0202). */
 		.exp_def	= 0x30,
 		.link_freq_index = 0,
 		.global_regs	= imx586_linear_10bit_global_regs,
@@ -978,17 +978,21 @@ static int imx586_set_ctrl(struct v4l2_ctrl *ctrl)
 
 	switch (ctrl->id) {
 	case V4L2_CID_EXPOSURE: {
-		/* Sony SHR0 is the readout start line: exposure = VTS - SHR0. */
-		u32 cur_vts = mode->height + imx586->vblank->val;
-		u32 shr0 = ctrl->val < cur_vts ? cur_vts - ctrl->val : 0;
+		/*
+		 * IMX586 0x0202/0x0203 is the integration time in lines
+		 * directly (not SHR0 = VTS - exposure): the mode table sets
+		 * 0x0bd0 = 3024 with VTS 3072 (near full-frame), and the
+		 * stock Intel driver writes the control value as-is.
+		 */
+		u32 exp = ctrl->val;
 
 		dev_info(imx586->dev,
-			 "set exposure=%u lines (vts=%u shr0=%u)\n",
-			 ctrl->val, cur_vts, shr0);
+			 "set exposure=%u lines (vts=%u)\n",
+			 exp, mode->height + imx586->vblank->val);
 		ret = imx586_write_reg(imx586->client, IMX586_REG_EXPOSURE_H,
-				       (shr0 >> 8) & 0xff);
+				       (exp >> 8) & 0xff);
 		ret |= imx586_write_reg(imx586->client, IMX586_REG_EXPOSURE_L,
-					shr0 & 0xff);
+					exp & 0xff);
 		break;
 	}
 
