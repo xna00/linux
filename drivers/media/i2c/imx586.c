@@ -1193,6 +1193,7 @@ static const struct imx586_mode *imx586_find_mode(u32 width, u32 height)
 /* ------------------------------------------------------------------ */
 
 static int imx586_set_pad_format(struct v4l2_subdev *sd,
+				 const struct v4l2_subdev_client_info *ci,
 				 struct v4l2_subdev_state *state,
 				 struct v4l2_subdev_format *fmt)
 {
@@ -1244,6 +1245,7 @@ static int imx586_enum_frame_size(struct v4l2_subdev *sd,
 }
 
 static int imx586_get_selection(struct v4l2_subdev *sd,
+				const struct v4l2_subdev_client_info *ci,
 				struct v4l2_subdev_state *state,
 				struct v4l2_subdev_selection *sel)
 {
@@ -1357,7 +1359,7 @@ static int imx586_init_state(struct v4l2_subdev *sd,
 	};
 
 	imx586_fill_pad_format(imx586->mode, &fmt.format);
-	imx586_set_pad_format(sd, state, &fmt);
+	imx586_set_pad_format(sd, NULL, state, &fmt);
 
 	return 0;
 }

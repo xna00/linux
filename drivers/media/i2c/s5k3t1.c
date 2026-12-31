@@ -1079,6 +1079,7 @@ static void s5k3t1_update_pad_format(struct s5k3t1 *s5k3t1,
 }
 
 static int s5k3t1_set_pad_format(struct v4l2_subdev *sd,
+				 const struct v4l2_subdev_client_info *ci,
 				 struct v4l2_subdev_state *state,
 				 struct v4l2_subdev_format *fmt)
 {
@@ -1159,6 +1160,7 @@ static int s5k3t1_enum_frame_size(struct v4l2_subdev *sd,
 }
 
 static int s5k3t1_get_selection(struct v4l2_subdev *sd,
+				const struct v4l2_subdev_client_info *ci,
 				struct v4l2_subdev_state *sd_state,
 				struct v4l2_subdev_selection *sel)
 {
@@ -1196,7 +1198,7 @@ static int s5k3t1_init_state(struct v4l2_subdev *sd,
 		},
 	};
 
-	return s5k3t1_set_pad_format(sd, state, &fmt);
+	return s5k3t1_set_pad_format(sd, NULL, state, &fmt);
 }
 
 static const struct v4l2_subdev_video_ops s5k3t1_video_ops = {

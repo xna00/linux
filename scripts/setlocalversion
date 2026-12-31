@@ -1,6 +1,6 @@
 #!/bin/sh
 # [crux] 2026-10-18: CONFIG_LOCALVERSION 已设置时不再附加 git scm/"+" 后缀，
-#           版号固定为 7.3.0-rc5-crux73，只在手动改 CONFIG_LOCALVERSION 时才变。
+#           版号固定为 7.4.0-crux74，只在手动改 CONFIG_LOCALVERSION 时才变。
 # SPDX-License-Identifier: GPL-2.0
 #
 # This scripts adds local version information from the version

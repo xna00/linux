@@ -357,13 +357,6 @@ struct hfi_msg_session_init_done_pkt {
 	u32 data[];
 };
 
-struct hfi_msg_session_property_info_pkt {
-	struct hfi_session_hdr_pkt shdr;
-	u32 num_properties;
-	u32 property;
-	u8 data[];
-};
-
 struct hfi_msg_sys_property_info_pkt {
 	struct hfi_pkt_hdr hdr;
 	u32 num_properties;
