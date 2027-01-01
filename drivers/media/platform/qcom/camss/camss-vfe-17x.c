@@ -420,6 +420,9 @@ static unsigned int pix_stats_bhist_w1 = 0x05db07cf;
 module_param(pix_stats_bhist_w1, uint, 0644);
 MODULE_PARM_DESC(pix_stats_bhist_w1, "BHist/HDRBHist config register 0xbe4/0xad4 word1");
 
+/* Shared debugfs root for all VFE instances (vfe0_wm11.., vfe1_wm11..). */
+static struct dentry *vfe_stats_debugfs_root;
+
 /*
  * BFStats23 DMI tables (stock Android torch-on capture, main camera):
  *  - sel 64/65: 27 x u64 ROI table (216 B, sel64 sha256 eacfee2d..., identical
@@ -1037,18 +1040,30 @@ static void vfe_pix_stats_configure(struct vfe_device *vfe)
 			}
 		}
 		vfe->stats_alloc = true;
-		vfe->stats_debugfs = debugfs_create_dir("qcom_camss_stats",
-							NULL);
-		for (i = 0; i < VFE_STATS_WM_NUM; i++) {
-			char name[32];
+		if (!vfe_stats_debugfs_root) {
+			vfe_stats_debugfs_root =
+				debugfs_create_dir("qcom_camss_stats", NULL);
+			if (IS_ERR_OR_NULL(vfe_stats_debugfs_root)) {
+				dev_warn(vfe->camss->dev,
+					 "VFE%d stats: debugfs root unavailable\n",
+					 vfe->id);
+				vfe_stats_debugfs_root = NULL;
+			}
+		}
+		vfe->stats_debugfs = vfe_stats_debugfs_root;
+		if (vfe->stats_debugfs) {
+			for (i = 0; i < VFE_STATS_WM_NUM; i++) {
+				char name[32];
 
-			vfe->stats_dbg[i].vfe = vfe;
-			vfe->stats_dbg[i].wm = i;
-			snprintf(name, sizeof(name), "vfe%u_wm%u", vfe->id,
-				 VFE_STATS_WM_FIRST + i);
-			debugfs_create_file(name, 0444, vfe->stats_debugfs,
-					    &vfe->stats_dbg[i],
-					    &vfe_stats_dbg_fops);
+				vfe->stats_dbg[i].vfe = vfe;
+				vfe->stats_dbg[i].wm = i;
+				snprintf(name, sizeof(name), "vfe%u_wm%u",
+					 vfe->id, VFE_STATS_WM_FIRST + i);
+				debugfs_create_file(name, 0444,
+						    vfe->stats_debugfs,
+						    &vfe->stats_dbg[i],
+						    &vfe_stats_dbg_fops);
+			}
 		}
 	}
 
