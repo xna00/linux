@@ -420,6 +420,13 @@ static unsigned int pix_stats_bhist_w1 = 0x05db07cf;
 module_param(pix_stats_bhist_w1, uint, 0644);
 MODULE_PARM_DESC(pix_stats_bhist_w1, "BHist/HDRBHist config register 0xbe4/0xad4 word1");
 
+/* Optional MNDS16 0xa68 override for sensors smaller than 4000x3000:
+ * configure the 2000x1500-style output as half of the actual PIX input. */
+static unsigned int pix_stats_mnds_half;
+module_param(pix_stats_mnds_half, uint, 0644);
+MODULE_PARM_DESC(pix_stats_mnds_half,
+		 "Configure MNDS16 0xa68 output as input/2 (for <4000x3000 sensors)");
+
 /* Shared debugfs root for all VFE instances (vfe0_wm11.., vfe1_wm11..). */
 static struct dentry *vfe_stats_debugfs_root;
 
@@ -1012,7 +1019,8 @@ static void vfe_pix_stats_write_wm_regs(struct vfe_device *vfe)
 	}
 }
 
-static void vfe_pix_stats_configure(struct vfe_device *vfe)
+static void vfe_pix_stats_configure(struct vfe_device *vfe,
+				    u32 in_w, u32 in_h)
 {
 	int i, j;
 
@@ -1078,6 +1086,31 @@ static void vfe_pix_stats_configure(struct vfe_device *vfe)
 		for (j = 0; j < b->count; j++)
 			writel_relaxed(b->vals[j],
 				       vfe->base + b->off + j * 4);
+	}
+
+	/* Optional MNDS16 0xa68 (2000x1500 output for 4000x3000 input)
+	 * override for smaller sensors (e.g. S5K3M5 2104x1184): same 2x
+	 * scaling factor/phase, input/output sizes from the actual PIX
+	 * input.  Needed so AWBBG/BHist ROIs fit the tele mode.
+	 */
+	if (pix_stats_mnds_half && in_w > 2 && in_h > 2) {
+		u32 hw = in_w - 1;
+		u32 hh = in_h - 1;
+		u32 ow = in_w / 2 - 1;
+		u32 oh = in_h / 2 - 1;
+		u32 blk[11] = {
+			0x00000003,
+			(ow << 16) | (hw & 0xffff),
+			0x30040000, 0, 0, hw & 0xffff,
+			(oh << 16) | (hh & 0xffff),
+			0x30040000, 0, 0, hh & 0xffff,
+		};
+
+		for (j = 0; j < 11; j++)
+			writel_relaxed(blk[j], vfe->base + 0xa68 + j * 4);
+		dev_info(vfe->camss->dev,
+			 "VFE%d stats MNDS16 0xa68 override: in=%ux%u out=%ux%u\n",
+			 vfe->id, in_w, in_h, in_w / 2, in_h / 2);
 	}
 
 	/* BFStats23 DMI: upload both bank0/bank1 copies (sel 64/65 ROI,
@@ -1363,7 +1396,7 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 	writel_relaxed(0x00000000, vfe->base + VFE_ROUND_CLAMP_CFG);
 
 	/* Stats config after stats module enable (stock order). */
-	vfe_pix_stats_configure(vfe);
+	vfe_pix_stats_configure(vfe, in_w, in_h);
 
 	/*
 	 * Demux configuration.
