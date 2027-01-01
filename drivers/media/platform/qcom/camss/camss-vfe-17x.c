@@ -407,6 +407,10 @@ static unsigned int pix_stats_stride = 1;
 module_param(pix_stats_stride, uint, 0644);
 MODULE_PARM_DESC(pix_stats_stride, "Stats WM stride register value (default 1)");
 
+static unsigned int pix_stats_bhist_w1 = 0x05db07cf;
+module_param(pix_stats_bhist_w1, uint, 0644);
+MODULE_PARM_DESC(pix_stats_bhist_w1, "BHist/HDRBHist config register 0xbe4/0xad4 word1");
+
 /* Stock stats module register values (Android main capture). */
 struct vfe_stats_reg_block {
 	u32 off;
@@ -452,6 +456,50 @@ static const struct vfe_stats_reg_block vfe_stats_regs_stock[] = {
 	{ 0x106c, 11, { 0x00000003, 0x04b30f9f, 0x3006a4ff, 0x00000000,
 			0x00000000, 0x00000f9f, 0x03860bb7, 0x3006a4ff,
 			0x00000000, 0x00000000, 0x00000bb7 } },
+	{ 0xfb4, 1, { 0x00000000 } },
+	{ 0xfc0, 5, { 0x00000004, 0x00000000, 0x00000000, 0x00000001,
+		      0x00133fff } },
+	{ 0xfe0, 19, { 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+		       0x00000000, 0x00000000, 0x00000000, 0xfffc0000,
+		       0x00000000, 0x00000000, 0x00000000, 0x00000000,
+		       0x00000000, 0x00000000, 0x00000000, 0x00000000,
+		       0x00000000, 0x00000000, 0x00000000 } },
+	{ 0xf80, 1, { 0xaaaa0001 } },
+	/* PreCrop10 / Crop10 / RoundClamp11 (stats crop paths) */
+	{ 0xd84, 2, { 0x00000bb7, 0x00000f9f } },
+	{ 0xd90, 2, { 0x000002ed, 0x000003e7 } },
+	{ 0xd98, 2, { 0x3ff00000, 0x00000006 } },
+	{ 0xda4, 2, { 0x000005db, 0x00000f9f } },
+	{ 0xdd0, 2, { 0x000000bb, 0x000000f9 } },
+	{ 0xdd8, 2, { 0x3ff00000, 0x00000006 } },
+	{ 0xe10, 2, { 0x00000bb7, 0x00000f9f } },
+	{ 0xe18, 2, { 0x3ff00000, 0x00000006 } },
+	{ 0xe50, 2, { 0x003c01a3, 0x0000027f } },
+	{ 0xe58, 2, { 0x0ff00000, 0x00000016 } },
+	{ 0x10c4, 2, { 0x00920679, 0x00040963 } },
+	{ 0x10d0, 2, { 0x0024019d, 0x00000257 } },
+	{ 0x10d8, 2, { 0x3ff00000, 0x00000006 } },
+	{ 0x10e0, 2, { 0x0049033c, 0x00040963 } },
+	{ 0x1108, 2, { 0x00080067, 0x00000095 } },
+	{ 0x1110, 2, { 0x3ff00000, 0x00000006 } },
+	{ 0x1138, 2, { 0x00920679, 0x00040963 } },
+	{ 0x1140, 2, { 0x3ff00000, 0x00000006 } },
+	/* PreCrop/Crop/RoundClamp module enable registers */
+	{ 0xe0c, 1, { 0x00000e00 } },
+	{ 0xe2c, 1, { 0x00000e00 } },
+	{ 0xe4c, 1, { 0x00000e00 } },
+	{ 0xe6c, 1, { 0x00000e00 } },
+	{ 0xd8c, 1, { 0x00000e00 } },
+	{ 0xdac, 1, { 0x00000e00 } },
+	{ 0xdcc, 1, { 0x00000e00 } },
+	{ 0xdec, 1, { 0x00000e00 } },
+	{ 0x10cc, 1, { 0x00000e00 } },
+	{ 0x10e8, 1, { 0x00000e00 } },
+	{ 0x1104, 1, { 0x00000e00 } },
+	{ 0x1120, 1, { 0x00000e00 } },
+	{ 0x1134, 1, { 0x00000e00 } },
+	{ 0x1148, 1, { 0x00000e00 } },
+	{ 0xfb0, 1, { 0x0000fd18 } },
 };
 
 /* 64 x u32 = 256 bytes, shared ABF/PDPC LUT (sha256 59edfae8...) */
@@ -890,6 +938,9 @@ static void vfe_pix_stats_configure(struct vfe_device *vfe)
 			writel_relaxed(b->vals[j],
 				       vfe->base + b->off + j * 4);
 	}
+
+	writel_relaxed(pix_stats_bhist_w1, vfe->base + 0xbe4 + 4);
+	writel_relaxed(pix_stats_bhist_w1, vfe->base + 0xad4 + 4);
 
 	/* Configure stats write masters 11..19 (width=0, height=0,
 	 * stride=1, en_cfg=0x3, frame_inc=0, image_addr=buffer).
