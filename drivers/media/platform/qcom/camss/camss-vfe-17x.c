@@ -151,6 +151,7 @@
 #define VFE_DMI_CFG				(0xc24)
 #define VFE_DMI_ADDR				(0xc28)
 #define VFE_DMI_DATA_LO				(0xc30)
+#define VFE_DMI_DATA_HI				(0xc2c)
 #define		DMI_AUTO_INC_EN			BIT(8)
 
 /* Gamma (RGB_LUT) */
@@ -164,6 +165,11 @@
 #define VFE_LINEAR_PTS				(0x4e0)
 #define		DMI_RAM_SEL_LINEAR_BANK0	9
 #define		DMI_RAM_SEL_LINEAR_BANK1	10
+
+/* Global tone mapping (GTM10) */
+#define VFE_GTM_CFG				(0x794)
+#define		DMI_RAM_SEL_GTM10_BANK0		24
+#define		DMI_RAM_SEL_GTM10_BANK1		25
 
 /* Lens shading correction (LSC34) */
 #define VFE_LSC_CFG				(0x6bc)
@@ -285,6 +291,36 @@ static int pix_lsc_block;
 module_param(pix_lsc_block, int, 0644);
 MODULE_PARM_DESC(pix_lsc_block,
 		 "LSC34 tuning block index (lens position/CCT/LED); 0 = first");
+
+/*
+ * Global tone mapping (GTM10). DMI sel 24/25 hold 64 u64 entries as
+ * captured from stock CamX WriteDMI:
+ *   word0 = B[k]  signed 26-bit slope of the ratio curve over segment k
+ *   word1 = S[k]  Q12 ratio base (4096 = 1.0)
+ * Hardware computes out = clamp(x * (S[k] + B[k] * (x - knot[k]) / 256)
+ * / 4096) in the Bayer domain (before demosaic, per CFA channel), using a
+ * fixed 65-entry knot table. The firmware file is the raw 512-byte DMI
+ * payload (64 x {B, S} u32), see tools/gtm-table.js.
+ * pix_gtm_mode selects the DMI upload style for A/B debugging:
+ *   0 = word0 -> DATA_LO, word1 -> DATA_HI (proven wrong vs stock)
+ *   1 = 128 x u32 sequential to DATA_LO
+ *   2 = 64 x u32 sequential to DATA_LO (word1 only)
+ *   3 = word0 -> DATA_HI, word1 -> DATA_LO (HI first, LO commits) - default
+ *   4 = same mapping, LO first then HI
+ */
+static char *pix_gtm_fw;
+module_param(pix_gtm_fw, charp, 0644);
+MODULE_PARM_DESC(pix_gtm_fw,
+		 "Firmware file with raw 512-byte GTM10 DMI table (64 x u64)");
+
+static unsigned int pix_gtm_enable = 1;
+module_param(pix_gtm_enable, uint, 0644);
+MODULE_PARM_DESC(pix_gtm_enable, "Enable GTM10 when pix_gtm_fw is set (0/1)");
+
+static unsigned int pix_gtm_mode = 3;
+module_param(pix_gtm_mode, uint, 0644);
+MODULE_PARM_DESC(pix_gtm_mode,
+		 "GTM10 DMI upload mode: 0 word0->LO/word1->HI, 1 128xLO, 2 64xLO word1, 3 word0->HI/word1->LO (default), 4 LO-then-HI");
 
 static void vfe_pix_free_tuning(struct vfe_pix_tuning *t)
 {
@@ -551,6 +587,52 @@ static void vfe_dmi_upload_lut(struct vfe_device *vfe, u8 ram_sel,
  * entry, packed value in the high word) to the DMI RAM as 36 u32 values
  * written to DATA_LO.
  */
+static void vfe_dmi_upload_gtm(struct vfe_device *vfe, u8 ram_sel,
+			       const u32 *data, int entries, unsigned int mode)
+{
+	int i;
+
+	writel_relaxed(DMI_AUTO_INC_EN | ram_sel, vfe->base + VFE_DMI_CFG);
+	writel_relaxed(0, vfe->base + VFE_DMI_ADDR);
+
+	if (mode == 0) {
+		for (i = 0; i < entries; i++) {
+			writel_relaxed(data[2 * i],
+				       vfe->base + VFE_DMI_DATA_LO);
+			writel_relaxed(data[2 * i + 1],
+				       vfe->base + VFE_DMI_DATA_HI);
+		}
+	} else if (mode == 1) {
+		for (i = 0; i < entries * 2; i++)
+			writel_relaxed(data[i], vfe->base + VFE_DMI_DATA_LO);
+	} else if (mode == 3) {
+		/* Verified against stock Android captures: word0 (B) goes to
+		 * DATA_HI, word1 (S) goes to DATA_LO; LO write commits the
+		 * entry and auto-increments the address.
+		 */
+		for (i = 0; i < entries; i++) {
+			writel_relaxed(data[2 * i],
+				       vfe->base + VFE_DMI_DATA_HI);
+			writel_relaxed(data[2 * i + 1],
+				       vfe->base + VFE_DMI_DATA_LO);
+		}
+	} else if (mode == 4) {
+		/* Same mapping, LO first then HI. */
+		for (i = 0; i < entries; i++) {
+			writel_relaxed(data[2 * i + 1],
+				       vfe->base + VFE_DMI_DATA_LO);
+			writel_relaxed(data[2 * i],
+				       vfe->base + VFE_DMI_DATA_HI);
+		}
+	} else {
+		for (i = 0; i < entries; i++)
+			writel_relaxed(data[2 * i + 1],
+				       vfe->base + VFE_DMI_DATA_LO);
+	}
+
+	writel_relaxed(0, vfe->base + VFE_DMI_CFG);
+}
+
 static void vfe_dmi_upload_linear_lut(struct vfe_device *vfe, u8 ram_sel,
 				      const u32 *data, int count)
 {
@@ -600,6 +682,7 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 	struct vfe_pix_tuning *t;
 	bool have_lin = false;
 	bool have_lsc = false;
+	bool have_gtm = false;
 	int i;
 
 	dev_info(vfe->camss->dev,
@@ -687,6 +770,41 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 	}
 
 	/*
+	 * Global tone mapping (GTM10, COLOR_EN bit 2). DMI sel 24/25.
+	 * Stock writes 0x794 (bank) before the DMI upload and alternates
+	 * banks every frame; we load both banks with the same table.
+	 */
+	if (pix_gtm_enable && pix_gtm_fw && *pix_gtm_fw) {
+		const struct firmware *gfw = NULL;
+		int ret = request_firmware(&gfw, pix_gtm_fw, vfe->camss->dev);
+
+		if (ret == 0 && gfw->size >= 512) {
+			u32 gtm[128];
+
+			memcpy(gtm, gfw->data, sizeof(gtm));
+			writel_relaxed(0, vfe->base + VFE_GTM_CFG);
+			vfe_dmi_upload_gtm(vfe, DMI_RAM_SEL_GTM10_BANK0,
+					   gtm, 64, pix_gtm_mode);
+			vfe_dmi_upload_gtm(vfe, DMI_RAM_SEL_GTM10_BANK1,
+					   gtm, 64, pix_gtm_mode);
+			have_gtm = true;
+			dev_info(vfe->camss->dev,
+				 "VFE%d PIX gtm10 loaded %s mode=%u e0=%08x/%08x e32=%08x/%08x e63=%08x/%08x bank=0x%x\n",
+				 vfe->id, pix_gtm_fw, pix_gtm_mode,
+				 gtm[0], gtm[1], gtm[64], gtm[65],
+				 gtm[126], gtm[127],
+				 readl_relaxed(vfe->base + VFE_GTM_CFG));
+		} else {
+			dev_warn(vfe->camss->dev,
+				 "VFE%d PIX gtm10: request_firmware(%s) failed: %d size=%zu\n",
+				 vfe->id, pix_gtm_fw, ret,
+				 gfw ? gfw->size : 0);
+		}
+		if (ret == 0)
+			release_firmware(gfw);
+	}
+
+	/*
 	 * Module enables.
 	 * LENS_EN: DEMUX(2) + DEMO(10) + BLACK_LEVEL(11) + LINEARIZATION(1
 	 *   when LUT is loaded) + LSC34(8 when mesh is loaded).
@@ -699,7 +817,8 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 	dev_info(vfe->camss->dev, "VFE%d PIX module_en=0x%08x\n",
 		 vfe->id, readl_relaxed(vfe->base + VFE_MODULE_EN));
 	writel_relaxed(pix_stats_en, vfe->base + VFE_MODULE_STATS);
-	writel_relaxed(pix_color_en ? pix_color_en : 0x0000000a,
+	writel_relaxed((pix_color_en ? pix_color_en : 0x0000000a) |
+		       (have_gtm ? BIT(2) : 0),
 		       vfe->base + VFE_MODULE_COLOR);
 	writel_relaxed(pix_zoom_en ? pix_zoom_en : 0x00000019,
 		       vfe->base + VFE_MODULE_ZOOM);
