@@ -1265,7 +1265,12 @@ static int iris_hfi_gen1_set_first_capture_config(struct iris_inst *inst)
 
 	dpb_count = iris_vpu_buf_count(inst, BUF_DPB);
 	output2_count = vb2_get_num_buffers(dst_q);
-	if (!dpb_count || output2_count < dpb_count) {
+	/*
+	 * On legacy VPU5 dpb_count is VIDEO_MAX_FRAME before firmware reports
+	 * its DPB minimum, while the CAPTURE queue only needs to be non-empty;
+	 * the linear OUTPUT2 count is independent of the internal DPB pool.
+	 */
+	if (!dpb_count || !output2_count) {
 		dev_err(inst->core->dev,
 			"Iris1: invalid first capture counts: codec=%p4cc output2=%u dpb=%u\n",
 			&inst->codec, output2_count, dpb_count);

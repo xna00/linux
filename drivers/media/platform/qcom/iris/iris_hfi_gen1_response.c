@@ -241,10 +241,40 @@ iris_hfi_gen1_sys_event_notify(struct iris_core *core, void *packet)
 	struct hfi_msg_event_notify_pkt *pkt = packet;
 	struct iris_inst *instance;
 
-	if (pkt->event_id == HFI_EVENT_SYS_ERROR)
-		dev_err(core->dev, "sys error (type: %x, session id:%x, data1:%x, data2:%x)\n",
-			pkt->event_id, pkt->shdr.session_id, pkt->event_data1,
-			pkt->event_data2);
+	/*
+	 * An event for a closed or unknown session is not a core failure.
+	 * Only an explicit system-error event may reset every live session.
+	 * SM8150 VPU5 emits events for a session while it is still being
+	 * initialized; treating those as a core error tears down the HFI
+	 * queues under the in-flight SESSION_INIT and wedges the firmware.
+	 */
+	if (pkt->event_id != HFI_EVENT_SYS_ERROR) {
+		dev_warn(core->dev,
+			 "ignoring event for unknown session: event=%#x session=%#x data=%#x,%#x\n",
+			 pkt->event_id, pkt->shdr.session_id,
+			 pkt->event_data1, pkt->event_data2);
+		return;
+	}
+
+	dev_err(core->dev, "sys error (type: %x, session id:%x, data1:%x, data2:%x)\n",
+		pkt->event_id, pkt->shdr.session_id, pkt->event_data1,
+		pkt->event_data2);
+
+	if (core->sfr_vaddr) {
+		u32 sfr_size;
+		size_t message_len;
+		char *message;
+
+		dma_rmb();
+		sfr_size = READ_ONCE(*(u32 *)core->sfr_vaddr);
+		if (sfr_size > sizeof(u32) && sfr_size <= SZ_4K) {
+			message = core->sfr_vaddr + sizeof(u32);
+			message_len = strnlen(message, sfr_size - sizeof(u32));
+			dev_err(core->dev, "SFR: %.*s\n", (int)message_len, message);
+		} else {
+			dev_err(core->dev, "SFR has invalid size %u\n", sfr_size);
+		}
+	}
 
 	core->state = IRIS_CORE_ERROR;
 

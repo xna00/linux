@@ -2589,6 +2589,16 @@ static inline int iris_vpu_dpb_count(struct iris_inst *inst)
 		return 11;
 
 	if (iris_split_mode_enabled(inst)) {
+		/*
+		 * Before sequence discovery, match the conservative OUTPUT count
+		 * sent to HFI. CAPTURE may start before firmware reports its DPB
+		 * minimum; the linear OUTPUT2 count is independent of this pool.
+		 * SM8150 VPU5 needs more than the generic 4 DPBs as soon as an
+		 * inter-coded stream starts; 4 stalls HEVC after the first few
+		 * reference frames.
+		 */
+		if (!inst->fw_min_count && inst->core->iris_platform_data->legacy_vpu5)
+			return VIDEO_MAX_FRAME;
 		return inst->fw_min_count ?
 			inst->fw_min_count : inst->buffers[BUF_OUTPUT].min_count;
 	}
