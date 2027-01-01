@@ -917,6 +917,55 @@ static const struct file_operations vfe_stats_dbg_fops = {
 	.read = vfe_stats_dbg_read,
 };
 
+/*
+ * BHist/HDRBHist ROI config registers (0xbe4/0xbe8, 0xad4/0xad8).
+ * The VFE reg_update latches the shadow bank into the active bank at
+ * the first frame, clobbering direct CPU writes made before streaming;
+ * the stock HAL therefore re-programs the stats write masters (and the
+ * histogram ROI) every frame via CDM.  Re-write them after each
+ * reg_update latch, at every SOF and on every pixel wm_update so that
+ * every frame gets the right stats config.
+ */
+static void vfe_pix_stats_write_hist_regs(struct vfe_device *vfe)
+{
+	writel_relaxed(0, vfe->base + 0xbe4);
+	writel_relaxed(pix_stats_bhist_w1, vfe->base + 0xbe4 + 4);
+	writel_relaxed(0, vfe->base + 0xad4);
+	writel_relaxed(pix_stats_bhist_w1, vfe->base + 0xad4 + 4);
+}
+
+static void vfe_pix_stats_write_wm_regs(struct vfe_device *vfe)
+{
+	int i;
+
+	for (i = 0; i < VFE_STATS_WM_NUM; i++) {
+		u8 wm = VFE_STATS_WM_FIRST + i;
+
+		writel_relaxed(0xf, vfe->base + VFE_BUS_WM_BURST_LIMIT(wm));
+		writel_relaxed(0, vfe->base +
+			       VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
+		writel_relaxed(0, vfe->base +
+			       VFE_BUS_WM_BUFFER_HEIGHT_CFG(wm));
+		writel_relaxed(pix_stats_packer,
+			       vfe->base + VFE_BUS_WM_PACKER_CFG(wm));
+		writel_relaxed(pix_stats_stride,
+			       vfe->base + VFE_BUS_WM_STRIDE(wm));
+		writel_relaxed(pix_stats_frame_inc,
+			       vfe->base + VFE_BUS_WM_FRAME_INC(wm));
+		writel_relaxed(lower_32_bits(vfe->stats_dma[i]),
+			       vfe->base + VFE_BUS_WM_IMAGE_ADDR(wm));
+		writel_relaxed(0, vfe->base +
+			       VFE_BUS_WM_IRQ_SUBSAMPLE_PERIOD(wm));
+		writel_relaxed(1, vfe->base +
+			       VFE_BUS_WM_IRQ_SUBSAMPLE_PATTERN(wm));
+		writel_relaxed(0, vfe->base +
+			       VFE_BUS_WM_FRAMEDROP_PERIOD(wm));
+		writel_relaxed(1, vfe->base +
+			       VFE_BUS_WM_FRAMEDROP_PATTERN(wm));
+		writel_relaxed(0x3, vfe->base + VFE_BUS_WM_CFG(wm));
+	}
+}
+
 static void vfe_pix_stats_configure(struct vfe_device *vfe)
 {
 	int i, j;
@@ -973,36 +1022,12 @@ static void vfe_pix_stats_configure(struct vfe_device *vfe)
 				       vfe->base + b->off + j * 4);
 	}
 
-	writel_relaxed(pix_stats_bhist_w1, vfe->base + 0xbe4 + 4);
-	writel_relaxed(pix_stats_bhist_w1, vfe->base + 0xad4 + 4);
+	vfe_pix_stats_write_hist_regs(vfe);
 
 	/* Configure stats write masters 11..19 (width=0, height=0,
 	 * stride=1, en_cfg=0x3, frame_inc=0, image_addr=buffer).
 	 */
-	for (i = 0; i < VFE_STATS_WM_NUM; i++) {
-		u8 wm = VFE_STATS_WM_FIRST + i;
-
-		writel_relaxed(0xf, vfe->base + VFE_BUS_WM_BURST_LIMIT(wm));
-		writel_relaxed(0, vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
-		writel_relaxed(0, vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(wm));
-		writel_relaxed(pix_stats_packer,
-			       vfe->base + VFE_BUS_WM_PACKER_CFG(wm));
-		writel_relaxed(pix_stats_stride,
-			       vfe->base + VFE_BUS_WM_STRIDE(wm));
-		writel_relaxed(pix_stats_frame_inc,
-			       vfe->base + VFE_BUS_WM_FRAME_INC(wm));
-		writel_relaxed(lower_32_bits(vfe->stats_dma[i]),
-			       vfe->base + VFE_BUS_WM_IMAGE_ADDR(wm));
-		writel_relaxed(0, vfe->base +
-			       VFE_BUS_WM_IRQ_SUBSAMPLE_PERIOD(wm));
-		writel_relaxed(1, vfe->base +
-			       VFE_BUS_WM_IRQ_SUBSAMPLE_PATTERN(wm));
-		writel_relaxed(0, vfe->base +
-			       VFE_BUS_WM_FRAMEDROP_PERIOD(wm));
-		writel_relaxed(1, vfe->base +
-			       VFE_BUS_WM_FRAMEDROP_PATTERN(wm));
-		writel_relaxed(0x3, vfe->base + VFE_BUS_WM_CFG(wm));
-	}
+	vfe_pix_stats_write_wm_regs(vfe);
 
 	dev_info(vfe->camss->dev,
 		 "VFE%d stats cfg: en=0x%x wm11_cfg=0x%x wm11_addr=0x%x wm19_cfg=0x%x dma0=0x%llx\n",
@@ -1713,6 +1738,11 @@ static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
 		writel_relaxed(1 << WM_CFG_EN,
 			       vfe->base + VFE_BUS_WM_CFG(wm));
 
+		if (pix_stats_en) {
+			vfe_pix_stats_write_wm_regs(vfe);
+			vfe_pix_stats_write_hist_regs(vfe);
+		}
+
 		dev_info_ratelimited(vfe->camss->dev,
 				     "VFE%d PIX wm_update wm%u (%s): addr=0x%llx stride=%u h=%u inc=%u\n",
 				     vfe->id, wm, is_uv ? "UV" : "Y",
@@ -1945,7 +1975,10 @@ error_get_output:
  */
 static void vfe_isr_sof(struct vfe_device *vfe, enum vfe_line_id line_id)
 {
-	/* nop */
+	if (pix_stats_en && line_id == VFE_LINE_PIX) {
+		vfe_pix_stats_write_wm_regs(vfe);
+		vfe_pix_stats_write_hist_regs(vfe);
+	}
 }
 
 /*
@@ -1957,6 +1990,12 @@ static void vfe_isr_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
 {
 	struct vfe_output *output;
 	unsigned long flags;
+
+	/* Re-program stats WMs + hist ROI after the reg_update latch. */
+	if (pix_stats_en && line_id == VFE_LINE_PIX) {
+		vfe_pix_stats_write_wm_regs(vfe);
+		vfe_pix_stats_write_hist_regs(vfe);
+	}
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
 	vfe->res->hw_ops->reg_update_clear(vfe, line_id);
