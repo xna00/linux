@@ -7,7 +7,10 @@
  * Copyright (C) 2020-2021 Linaro Ltd.
  */
 
+#include <linux/debugfs.h>
+#include <linux/dma-mapping.h>
 #include <linux/firmware.h>
+#include <linux/fs.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -382,6 +385,69 @@ static const u32 vfe_abf_regs2_stock[VFE_ABF_REGS2] = {
 	0x0a00009a, 0x0a00009a,
 };
 
+/*
+ * VFE stats: stock VFE_MODULE_STATS=0x13f configures HDRBE, HDRBHist,
+ * BFStats, TL_BG, AWB_BG, BHist and RS stats; write masters 11..19 carry
+ * their outputs.  Buffers are exposed read-only via debugfs
+ * (/sys/kernel/debug/qcom_camss_stats/vfeN_wmWM).
+ */
+#define VFE_STATS_WM_FIRST			11
+#define VFE_STATS_WM_NUM			9
+#define VFE_STATS_BUF_SIZE			0x10000
+
+static char *pix_stats_fw;
+module_param(pix_stats_fw, charp, 0644);
+MODULE_PARM_DESC(pix_stats_fw, "Optional stats DMI firmware (unused for now)");
+
+static unsigned int pix_stats_packer;
+module_param(pix_stats_packer, uint, 0644);
+MODULE_PARM_DESC(pix_stats_packer, "Stats WM packer_cfg (0=PLAIN_128, 5=PLAIN16, 0xa=PLAIN64, 1=PLAIN8)");
+
+static unsigned int pix_stats_stride = 1;
+module_param(pix_stats_stride, uint, 0644);
+MODULE_PARM_DESC(pix_stats_stride, "Stats WM stride register value (default 1)");
+
+/* Stock stats module register values (Android main capture). */
+struct vfe_stats_reg_block {
+	u32 off;
+	u32 count;
+	u32 vals[9];
+};
+
+static const struct vfe_stats_reg_block vfe_stats_regs_stock[] = {
+	{ 0xaac, 1, { 0x00000d48 } },
+	{ 0xab8, 7, { 0x00000000, 0x002f003f, 0x003d003d,
+		      0x3e7f3e7f, 0x3e7f3e7f, 0x00000000, 0x00000000 } },
+	{ 0xad4, 2, { 0x00000000, 0x05db07cf } },
+	{ 0xae4, 3, { 0x00012206, 0x00000000, 0x00000000 } },
+	{ 0xaf0, 9, { 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+		      0x00000b6e, 0xec00f492, 0xcc3d6e51, 0x00001400,
+		      0xd8f94a10 } },
+	{ 0xb40, 3, { 0x00000b6e, 0xec00f492, 0xcc3d6e51 } },
+	{ 0xb4c, 1, { 0x00030003 } },
+	{ 0xb50, 5, { 0x00000258, 0x00000000, 0x03081040, 0x0b247144,
+		      0x0000040d } },
+	{ 0xb78, 5, { 0x00000258, 0x00000000, 0x03081040, 0x0b247144,
+		      0x0000040d } },
+	{ 0xb8c, 2, { 0x00000010, 0x00000010 } },
+	{ 0xb94, 6, { 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+		      0x00000000, 0x00000000 } },
+	{ 0xbac, 7, { 0x00000000, 0x0017001f, 0x007b007b,
+		      0x3fff3fff, 0x3fff3fff, 0x00000000, 0x00000000 } },
+	{ 0xbc8, 7, { 0x00000000, 0x002f003f, 0x003d003d,
+		      0x3c3f3c3f, 0x3c3f3c3f, 0x00000000, 0x00000000 } },
+	{ 0xbe4, 2, { 0x00000000, 0x05db07cf } },
+	{ 0xbec, 3, { 0x00000000, 0x03e70007, 0x000200f9 } },
+	{ 0xc0c, 1, { 0x03c96260 } },
+	{ 0xc10, 1, { 0x00000000 } },
+	{ 0xc14, 1, { 0x00000000 } },
+	{ 0xc98, 1, { 0x00ffff00 } },
+	{ 0xc9c, 2, { 0x00001400, 0xd8f94a10 } },
+	{ 0xca4, 2, { 0x00200040, 0x0b980f60 } },
+	{ 0xcac, 1, { 0x00ffff00 } },
+	{ 0xcb0, 1, { 0x00ffff00 } },
+};
+
 /* 64 x u32 = 256 bytes, shared ABF/PDPC LUT (sha256 59edfae8...) */
 static const u32 vfe_iq_lut_stock[64] = {
 	0x00100000, 0x00100040, 0x00100080, 0x001000c0,
@@ -745,6 +811,116 @@ static void vfe_pix_gamma_lut(u32 *lut, int count)
 		lut[i] = val[i] | ((val[i + 1] - val[i]) << 10);
 }
 
+static ssize_t vfe_stats_dbg_read(struct file *file, char __user *buf,
+				  size_t count, loff_t *ppos)
+{
+	struct vfe_stats_dbg *dbg = file_inode(file)->i_private;
+	struct vfe_device *vfe = dbg->vfe;
+	void *p = vfe->stats_buf[dbg->wm];
+
+	if (!p)
+		return -ENODEV;
+	return simple_read_from_buffer(buf, count, ppos, p,
+				       VFE_STATS_BUF_SIZE);
+}
+
+static const struct file_operations vfe_stats_dbg_fops = {
+	.owner = THIS_MODULE,
+	.read = vfe_stats_dbg_read,
+};
+
+static void vfe_pix_stats_configure(struct vfe_device *vfe)
+{
+	int i, j;
+
+	if (!pix_stats_en)
+		return;
+
+	if (!vfe->stats_alloc) {
+		for (i = 0; i < VFE_STATS_WM_NUM; i++) {
+			vfe->stats_buf[i] = dma_alloc_coherent(vfe->camss->dev,
+							      VFE_STATS_BUF_SIZE,
+							      &vfe->stats_dma[i],
+							      GFP_KERNEL);
+			if (!vfe->stats_buf[i]) {
+				dev_err(vfe->camss->dev,
+					"VFE%d stats: dma_alloc_coherent failed at %d\n",
+					vfe->id, i);
+				while (i-- > 0) {
+					dma_free_coherent(vfe->camss->dev,
+							  VFE_STATS_BUF_SIZE,
+							  vfe->stats_buf[i],
+							  vfe->stats_dma[i]);
+					vfe->stats_buf[i] = NULL;
+				}
+				return;
+			}
+		}
+		vfe->stats_alloc = true;
+		vfe->stats_debugfs = debugfs_create_dir("qcom_camss_stats",
+							NULL);
+		for (i = 0; i < VFE_STATS_WM_NUM; i++) {
+			char name[32];
+
+			vfe->stats_dbg[i].vfe = vfe;
+			vfe->stats_dbg[i].wm = i;
+			snprintf(name, sizeof(name), "vfe%u_wm%u", vfe->id,
+				 VFE_STATS_WM_FIRST + i);
+			debugfs_create_file(name, 0444, vfe->stats_debugfs,
+					    &vfe->stats_dbg[i],
+					    &vfe_stats_dbg_fops);
+		}
+	}
+
+	for (i = 0; i < VFE_STATS_WM_NUM; i++)
+		memset(vfe->stats_buf[i], 0, VFE_STATS_BUF_SIZE);
+
+	/* Stock stats module configuration registers. */
+	for (i = 0; i < ARRAY_SIZE(vfe_stats_regs_stock); i++) {
+		const struct vfe_stats_reg_block *b =
+			&vfe_stats_regs_stock[i];
+
+		for (j = 0; j < b->count; j++)
+			writel_relaxed(b->vals[j],
+				       vfe->base + b->off + j * 4);
+	}
+
+	/* Configure stats write masters 11..19 (width=0, height=0,
+	 * stride=1, en_cfg=0x3, frame_inc=0, image_addr=buffer).
+	 */
+	for (i = 0; i < VFE_STATS_WM_NUM; i++) {
+		u8 wm = VFE_STATS_WM_FIRST + i;
+
+		writel_relaxed(0xf, vfe->base + VFE_BUS_WM_BURST_LIMIT(wm));
+		writel_relaxed(0, vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
+		writel_relaxed(0, vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(wm));
+		writel_relaxed(pix_stats_packer,
+			       vfe->base + VFE_BUS_WM_PACKER_CFG(wm));
+		writel_relaxed(pix_stats_stride,
+			       vfe->base + VFE_BUS_WM_STRIDE(wm));
+		writel_relaxed(0, vfe->base + VFE_BUS_WM_FRAME_INC(wm));
+		writel_relaxed(lower_32_bits(vfe->stats_dma[i]),
+			       vfe->base + VFE_BUS_WM_IMAGE_ADDR(wm));
+		writel_relaxed(0, vfe->base +
+			       VFE_BUS_WM_IRQ_SUBSAMPLE_PERIOD(wm));
+		writel_relaxed(1, vfe->base +
+			       VFE_BUS_WM_IRQ_SUBSAMPLE_PATTERN(wm));
+		writel_relaxed(0, vfe->base +
+			       VFE_BUS_WM_FRAMEDROP_PERIOD(wm));
+		writel_relaxed(1, vfe->base +
+			       VFE_BUS_WM_FRAMEDROP_PATTERN(wm));
+		writel_relaxed(0x3, vfe->base + VFE_BUS_WM_CFG(wm));
+	}
+
+	dev_info(vfe->camss->dev,
+		 "VFE%d stats cfg: en=0x%x wm11_cfg=0x%x wm11_addr=0x%x wm19_cfg=0x%x dma0=0x%llx\n",
+		 vfe->id, pix_stats_en,
+		 readl_relaxed(vfe->base + VFE_BUS_WM_CFG(11)),
+		 readl_relaxed(vfe->base + VFE_BUS_WM_IMAGE_ADDR(11)),
+		 readl_relaxed(vfe->base + VFE_BUS_WM_CFG(19)),
+		 (unsigned long long)vfe->stats_dma[0]);
+}
+
 static void vfe_pix_configure_isp(struct vfe_device *vfe,
 				  struct vfe_line *line)
 {
@@ -956,6 +1132,8 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 				 readl_relaxed(vfe->base + VFE_BPC_CFG + 6 * 4));
 		}
 	}
+
+	vfe_pix_stats_configure(vfe);
 
 	/*
 	 * Module enables.

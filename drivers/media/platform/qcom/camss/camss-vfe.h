@@ -11,6 +11,7 @@
 #define QC_MSM_CAMSS_VFE_H
 
 #include <linux/clk.h>
+#include <linux/dma-mapping.h>
 #include <linux/spinlock_types.h>
 #include <media/media-entity.h>
 #include <media/v4l2-device.h>
@@ -172,6 +173,15 @@ struct vfe_device {
 	struct device_link *genpd_link;
 	/* Parsed Chromatix ISP tuning for the PIX path (optional) */
 	struct vfe_pix_tuning *pix_tuning;
+	/* Coherent stats buffers for write masters 11..19 (optional) */
+	void *stats_buf[9];
+	dma_addr_t stats_dma[9];
+	bool stats_alloc;
+	struct dentry *stats_debugfs;
+	struct vfe_stats_dbg {
+		struct vfe_device *vfe;
+		int wm;
+	} stats_dbg[9];
 };
 
 struct camss_subdev_resources;
