@@ -420,6 +420,32 @@ static unsigned int pix_stats_bhist_w1 = 0x05db07cf;
 module_param(pix_stats_bhist_w1, uint, 0644);
 MODULE_PARM_DESC(pix_stats_bhist_w1, "BHist/HDRBHist config register 0xbe4/0xad4 word1");
 
+/*
+ * BFStats23 DMI tables (stock Android torch-on capture, main camera):
+ *  - sel 64/65: 27 x u64 ROI table (216 B, sel64 sha256 eacfee2d..., identical
+ *    to sel65).  The HAL byte-swaps the 32-bit halves before WriteDMI, so
+ *    the hardware entry is (low32 << 32) | high32; upload with DATA_HI=low32,
+ *    DATA_LO=high32 (same convention as GTM mode 3).
+ *  - sel 66/67: 32 x u32 BF gamma LUT (128 B, sel66 sha256 ff41ef60...,
+ *    identical to sel67), written directly to DATA_LO.
+ */
+static const u32 vfe_bf_roi_dmi_stock[54] = {
+	0x00000000, 0x00000000, 0x000b5422, 0x0036c0a7, 0x004d0c22, 0x0036c0a7, 0x008ec422, 0x0036c0a7,
+	0x00d07c22, 0x0036c0a7, 0x01123422, 0x0036c0a7, 0x014b5427, 0x4036c0a7, 0x018d0c27, 0x4036c0a7,
+	0x01cec427, 0x4036c0a7, 0x02107c27, 0x4036c0a7, 0x02523427, 0x4036c0a7, 0x028b542c, 0x8036c0a7,
+	0x02cd0c2c, 0x8036c0a7, 0x030ec42c, 0x8036c0a7, 0x03507c2c, 0x8036c0a7, 0x0392342c, 0x8036c0a7,
+	0x03cb5431, 0xc036c0a7, 0x040d0c31, 0xc036c0a7, 0x044ec431, 0xc036c0a7, 0x04907c31, 0xc036c0a7,
+	0x04d23431, 0xc036c0a7, 0x050b5437, 0x0036c0a7, 0x054d0c37, 0x0036c0a7, 0x058ec437, 0x0036c0a7,
+	0x05d07c37, 0x0036c0a7, 0x06123437, 0x0036c0a7, 0x00000000, 0x00000000,
+};
+
+static const u32 vfe_bf_gamma_dmi_stock[32] = {
+	0x00800000, 0x00800200, 0x00800400, 0x00800600, 0x00800800, 0x00800a00, 0x00800c00, 0x00800e00,
+	0x00801000, 0x00801200, 0x00801400, 0x00801600, 0x00801800, 0x00801a00, 0x00801c00, 0x00801e00,
+	0x00802000, 0x00802200, 0x00802400, 0x00802600, 0x00802800, 0x00802a00, 0x00802c00, 0x00802e00,
+	0x00803000, 0x00803200, 0x00803400, 0x00803600, 0x00803800, 0x00803a00, 0x00803c00, 0x07fffe00,
+};
+
 /* Stock stats module register values (Android main capture). */
 struct vfe_stats_reg_block {
 	u32 off;
@@ -882,6 +908,23 @@ static void vfe_dmi_upload_linear_lut(struct vfe_device *vfe, u8 ram_sel,
 	writel_relaxed(0, vfe->base + VFE_DMI_CFG);
 }
 
+static void vfe_dmi_upload_bf_roi(struct vfe_device *vfe, u8 ram_sel,
+				   const u32 *data, int entries)
+{
+	int i;
+
+	writel_relaxed(DMI_AUTO_INC_EN | ram_sel, vfe->base + VFE_DMI_CFG);
+	writel_relaxed(0, vfe->base + VFE_DMI_ADDR);
+
+	for (i = 0; i < entries; i++) {
+		/* captured table has the 32-bit halves swapped */
+		writel_relaxed(data[2 * i], vfe->base + VFE_DMI_DATA_HI);
+		writel_relaxed(data[2 * i + 1], vfe->base + VFE_DMI_DATA_LO);
+	}
+
+	writel_relaxed(0, vfe->base + VFE_DMI_CFG);
+}
+
 static void vfe_pix_gamma_lut(u32 *lut, int count)
 {
 	u32 val[65];
@@ -1021,6 +1064,24 @@ static void vfe_pix_stats_configure(struct vfe_device *vfe)
 			writel_relaxed(b->vals[j],
 				       vfe->base + b->off + j * 4);
 	}
+
+	/* BFStats23 DMI: upload both bank0/bank1 copies (sel 64/65 ROI,
+	 * sel 66/67 gamma LUT); 0xae4 selects bank1 (0x12206) in stock
+	 * table.  Re-upload every stream start; DMI RAM is not shadowed.
+	 */
+	vfe_dmi_upload_bf_roi(vfe, 64, vfe_bf_roi_dmi_stock,
+			      ARRAY_SIZE(vfe_bf_roi_dmi_stock) / 2);
+	vfe_dmi_upload_bf_roi(vfe, 65, vfe_bf_roi_dmi_stock,
+			      ARRAY_SIZE(vfe_bf_roi_dmi_stock) / 2);
+	vfe_dmi_upload_lut(vfe, 66, vfe_bf_gamma_dmi_stock,
+			   ARRAY_SIZE(vfe_bf_gamma_dmi_stock));
+	vfe_dmi_upload_lut(vfe, 67, vfe_bf_gamma_dmi_stock,
+			   ARRAY_SIZE(vfe_bf_gamma_dmi_stock));
+	dev_info(vfe->camss->dev,
+		 "VFE%d stats BF DMI: sel64/65 roi[0]=%08x/%08x sel66/67 gamma[0]=%08x/%08x dmi_addr=0x%x\n",
+		 vfe->id, vfe_bf_roi_dmi_stock[0], vfe_bf_roi_dmi_stock[1],
+		 vfe_bf_gamma_dmi_stock[0], vfe_bf_gamma_dmi_stock[31],
+		 readl_relaxed(vfe->base + VFE_DMI_ADDR));
 
 	vfe_pix_stats_write_hist_regs(vfe);
 
