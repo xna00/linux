@@ -393,7 +393,7 @@ static const u32 vfe_abf_regs2_stock[VFE_ABF_REGS2] = {
  */
 #define VFE_STATS_WM_FIRST			11
 #define VFE_STATS_WM_NUM			9
-#define VFE_STATS_BUF_SIZE			0x10000
+#define VFE_STATS_BUF_SIZE			0x20000
 
 static char *pix_stats_fw;
 module_param(pix_stats_fw, charp, 0644);
@@ -446,6 +446,12 @@ static const struct vfe_stats_reg_block vfe_stats_regs_stock[] = {
 	{ 0xca4, 2, { 0x00200040, 0x0b980f60 } },
 	{ 0xcac, 1, { 0x00ffff00 } },
 	{ 0xcb0, 1, { 0x00ffff00 } },
+	{ 0x1040, 11, { 0x00000003, 0x09670f9f, 0x3003527f, 0x00000000,
+			0x00000000, 0x00000f9f, 0x070d0bb7, 0x3003527f,
+			0x00000000, 0x00000000, 0x00000bb7 } },
+	{ 0x106c, 11, { 0x00000003, 0x04b30f9f, 0x3006a4ff, 0x00000000,
+			0x00000000, 0x00000f9f, 0x03860bb7, 0x3006a4ff,
+			0x00000000, 0x00000000, 0x00000bb7 } },
 };
 
 /* 64 x u32 = 256 bytes, shared ABF/PDPC LUT (sha256 59edfae8...) */
