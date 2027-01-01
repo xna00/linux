@@ -407,6 +407,15 @@ static unsigned int pix_stats_stride = 1;
 module_param(pix_stats_stride, uint, 0644);
 MODULE_PARM_DESC(pix_stats_stride, "Stats WM stride register value (default 1)");
 
+static unsigned int pix_stats_frame_inc;
+module_param(pix_stats_frame_inc, uint, 0644);
+MODULE_PARM_DESC(pix_stats_frame_inc, "Stats WM frame_inc register value (default 0)");
+
+static unsigned int pix_stats_lite;
+module_param(pix_stats_lite, uint, 0644);
+MODULE_PARM_DESC(pix_stats_lite,
+		 "Enable CAMIF Lite/stats path: core_cfg bit24 + reg_update bit5 (0/1)");
+
 static unsigned int pix_stats_bhist_w1 = 0x05db07cf;
 module_param(pix_stats_bhist_w1, uint, 0644);
 MODULE_PARM_DESC(pix_stats_bhist_w1, "BHist/HDRBHist config register 0xbe4/0xad4 word1");
@@ -415,7 +424,7 @@ MODULE_PARM_DESC(pix_stats_bhist_w1, "BHist/HDRBHist config register 0xbe4/0xad4
 struct vfe_stats_reg_block {
 	u32 off;
 	u32 count;
-	u32 vals[9];
+	u32 vals[19];
 };
 
 static const struct vfe_stats_reg_block vfe_stats_regs_stock[] = {
@@ -754,18 +763,8 @@ static inline void vfe_reg_set(struct vfe_device *vfe, u32 reg, u32 set_bits)
 
 static void vfe_global_reset(struct vfe_device *vfe)
 {
-	u32 reset_bits = GLOBAL_RESET_CMD_CORE		|
-			 GLOBAL_RESET_CMD_CAMIF		|
-			 GLOBAL_RESET_CMD_BUS		|
-			 GLOBAL_RESET_CMD_BUS_BDG	|
-			 GLOBAL_RESET_CMD_REGISTER	|
-			 GLOBAL_RESET_CMD_TESTGEN	|
-			 GLOBAL_RESET_CMD_DSP		|
-			 GLOBAL_RESET_CMD_IDLE_CGC	|
-			 GLOBAL_RESET_CMD_RDI0		|
-			 GLOBAL_RESET_CMD_RDI1		|
-			 GLOBAL_RESET_CMD_RDI2		|
-			 GLOBAL_RESET_CMD_RDI3;
+	/* Stock CAM_VFE_HW_RESET_HW_AND_REG_VAL = 0x3F9F */
+	u32 reset_bits = 0x00003f9f;
 
 	writel_relaxed(BIT(31), vfe->base + VFE_IRQ_MASK_0);
 
@@ -990,7 +989,8 @@ static void vfe_pix_stats_configure(struct vfe_device *vfe)
 			       vfe->base + VFE_BUS_WM_PACKER_CFG(wm));
 		writel_relaxed(pix_stats_stride,
 			       vfe->base + VFE_BUS_WM_STRIDE(wm));
-		writel_relaxed(0, vfe->base + VFE_BUS_WM_FRAME_INC(wm));
+		writel_relaxed(pix_stats_frame_inc,
+			       vfe->base + VFE_BUS_WM_FRAME_INC(wm));
 		writel_relaxed(lower_32_bits(vfe->stats_dma[i]),
 			       vfe->base + VFE_BUS_WM_IMAGE_ADDR(wm));
 		writel_relaxed(0, vfe->base +
@@ -1053,8 +1053,13 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 	writel_relaxed(0xffffffff, vfe->base + 0x038);
 	writel_relaxed(0xffffffff, vfe->base + 0x03c);
 
-	/* CORE_CFG: Bayer pattern, input mux CAMIF */
-	writel_relaxed(pattern, vfe->base + VFE_CORE_CFG);
+	/* CORE_CFG: Bayer pattern, input mux CAMIF; CAMIF Lite
+	 * (stats/dual-PD path) additionally sets bit24 (dual_pd_path_sel).
+	 */
+	if (pix_stats_en && pix_stats_lite)
+		writel_relaxed(pattern | BIT(24), vfe->base + VFE_CORE_CFG);
+	else
+		writel_relaxed(pattern, vfe->base + VFE_CORE_CFG);
 
 	/*
 	 * Linearization (module bit 1). Needs its DMI LUT (sel 9) loaded
@@ -1225,8 +1230,6 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 		}
 	}
 
-	vfe_pix_stats_configure(vfe);
-
 	/*
 	 * Module enables.
 	 * LENS_EN: DEMUX(2) + DEMO(10) + BLACK_LEVEL(11) + LINEARIZATION(1
@@ -1257,6 +1260,9 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 		 readl_relaxed(vfe->base + VFE_MODULE_COLOR),
 		 readl_relaxed(vfe->base + VFE_MODULE_ZOOM));
 	writel_relaxed(0x00000000, vfe->base + VFE_ROUND_CLAMP_CFG);
+
+	/* Stats config after stats module enable (stock order). */
+	vfe_pix_stats_configure(vfe);
 
 	/*
 	 * Demux configuration.
@@ -1408,13 +1414,13 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 	writel_relaxed(0x00000003, vfe->base + VFE_SCALE_Y_CFG + 0x00);
 	writel_relaxed(((out_w - 1) << 16) | (in_w - 1),
 		       vfe->base + VFE_SCALE_Y_CFG + 0x04);
-	writel_relaxed(0x30036666, vfe->base + VFE_SCALE_Y_CFG + 0x08);
+	writel_relaxed(0x30020000, vfe->base + VFE_SCALE_Y_CFG + 0x08);
 	writel_relaxed(0x00000000, vfe->base + VFE_SCALE_Y_CFG + 0x0c);
 	writel_relaxed(0x00000000, vfe->base + VFE_SCALE_Y_CFG + 0x10);
 	writel_relaxed(in_w - 1, vfe->base + VFE_SCALE_Y_CFG + 0x14);
 	writel_relaxed(((out_h - 1) << 16) | (in_h - 1),
 		       vfe->base + VFE_SCALE_Y_CFG + 0x18);
-	writel_relaxed(0x30036666, vfe->base + VFE_SCALE_Y_CFG + 0x1c);
+	writel_relaxed(0x30020000, vfe->base + VFE_SCALE_Y_CFG + 0x1c);
 	writel_relaxed(0x00000000, vfe->base + VFE_SCALE_Y_CFG + 0x20);
 	writel_relaxed(0x00000000, vfe->base + VFE_SCALE_Y_CFG + 0x24);
 	writel_relaxed(in_h - 1, vfe->base + VFE_SCALE_Y_CFG + 0x28);
@@ -1422,13 +1428,13 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 	writel_relaxed(0x00000003, vfe->base + VFE_SCALE_UV_CFG + 0x00);
 	writel_relaxed((((out_w / 2) - 1) << 16) | (in_w - 1),
 		       vfe->base + VFE_SCALE_UV_CFG + 0x04);
-	writel_relaxed(0x3006cccc, vfe->base + VFE_SCALE_UV_CFG + 0x08);
+	writel_relaxed(0x30040000, vfe->base + VFE_SCALE_UV_CFG + 0x08);
 	writel_relaxed(0x00000000, vfe->base + VFE_SCALE_UV_CFG + 0x0c);
 	writel_relaxed(0x00000000, vfe->base + VFE_SCALE_UV_CFG + 0x10);
 	writel_relaxed(in_w - 1, vfe->base + VFE_SCALE_UV_CFG + 0x14);
 	writel_relaxed((((out_h / 2) - 1) << 16) | (in_h - 1),
 		       vfe->base + VFE_SCALE_UV_CFG + 0x18);
-	writel_relaxed(0x3006cccc, vfe->base + VFE_SCALE_UV_CFG + 0x1c);
+	writel_relaxed(0x30040000, vfe->base + VFE_SCALE_UV_CFG + 0x1c);
 	writel_relaxed(0x00000000, vfe->base + VFE_SCALE_UV_CFG + 0x20);
 	writel_relaxed(0x00000000, vfe->base + VFE_SCALE_UV_CFG + 0x24);
 	writel_relaxed(in_h - 1, vfe->base + VFE_SCALE_UV_CFG + 0x28);
@@ -1449,22 +1455,22 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 	writel_relaxed(CMD_CLEAR_CAMIF_STATUS, vfe->base + VFE_CAMIF_CMD);
 	writel_relaxed(CFG_RAW_CROP_EN | CFG_VFE_OUTPUT_EN | CFG_BUS_OUTPUT_EN,
 		       vfe->base + VFE_CAMIF_CFG);
-	writel_relaxed(0x00000000, vfe->base + VFE_CAMIF_LINE_SKIP_PATTERN);
-	writel_relaxed(0x00000000, vfe->base + VFE_CAMIF_PIXEL_SKIP_PATTERN);
+	writel_relaxed(0x0000aaaa, vfe->base + VFE_CAMIF_LINE_SKIP_PATTERN);
+	writel_relaxed(0x0000ffff, vfe->base + VFE_CAMIF_PIXEL_SKIP_PATTERN);
 	writel_relaxed(0x00000f0f, vfe->base + VFE_CAMIF_SKIP_PERIOD);
 	writel_relaxed(0x00000001, vfe->base + VFE_CAMIF_IRQ_SUBSAMPLE_PATTERN);
-	writel_relaxed(((in_h / 2) << 16) | 0x14, vfe->base + VFE_EPOCH_IRQ);
+	writel_relaxed((((in_h - 1) / 2) << 16) | 0x14,
+		       vfe->base + VFE_EPOCH_IRQ);
 
-	/* ISP flush/halt config and dual PD CGC override */
-	writel_relaxed(0x01010000, vfe->base + 0xf80);
-	writel_relaxed(0x01010000, vfe->base + 0xf84);
-	writel_relaxed(0x01010000, vfe->base + 0xf88);
-	writel_relaxed(0x01010000, vfe->base + 0xf8c);
-	writel_relaxed(0x00000001, vfe->base + 0xfac);
+	/* 0xf80 (stock IFENode::AcquireResources) = 0xaaaa0001; the
+	 * openpilot 0xf84/0xf88/0xf8c/0xfac writes are not present in the
+	 * VFE175 stock capture and overwrote stats config, so drop them.
+	 */
+	writel_relaxed(0xaaaa0001, vfe->base + 0xf80);
 
-	/* CAMIF raw crop: full frame */
-	writel_relaxed(in_w - 1, vfe->base + VFE_CAMIF_RAW_CROP_WIDTH);
-	writel_relaxed(in_h - 1, vfe->base + VFE_CAMIF_RAW_CROP_HEIGHT);
+	/* CAMIF raw crop: stock IFECAMIF::Execute writes 0/0 */
+	writel_relaxed(0, vfe->base + VFE_CAMIF_RAW_CROP_WIDTH);
+	writel_relaxed(0, vfe->base + VFE_CAMIF_RAW_CROP_HEIGHT);
 
 	/* Gamma LUT on all 3 channels (sel 26 G, 28 B, 30 R) */
 	if (t) {
@@ -1491,10 +1497,91 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 	}
 	writel_relaxed(0x00000000, vfe->base + VFE_GAMMA_CFG);
 
-	/* Composite group 0 groups Y and UV write masters. */
+	/* Composite groups (stock): group0 = WM14, group1 = stats WMs
+	 * 11,12,13,15,16,17, group2 = Y/UV pixel WMs, group3 = WM7/8.
+	 */
+	writel_relaxed(0x00004000, vfe->base + VFE_BUS_COMP_GROUP(0));
+	writel_relaxed(0x0003b800, vfe->base + VFE_BUS_COMP_GROUP(1));
 	writel_relaxed(BIT(wm_y) | BIT(wm_uv),
-		       vfe->base + VFE_BUS_COMP_GROUP(0));
+		       vfe->base + VFE_BUS_COMP_GROUP(2));
+	writel_relaxed(0x00000180, vfe->base + VFE_BUS_COMP_GROUP(3));
 
+	{
+		char line[256];
+		int off, j;
+
+		for (off = 0x9a0; off < 0x1160; off += 64) {
+			int n = 0;
+
+			n += scnprintf(line + n, sizeof(line) - n,
+				       "VFE%d regs %04x:", vfe->id, off);
+			for (j = 0; j < 16; j++)
+				n += scnprintf(line + n, sizeof(line) - n,
+					       " %08x",
+					       readl_relaxed(vfe->base + off + j * 4));
+			dev_info(vfe->camss->dev, "%s\n", line);
+		}
+		for (off = 0x0; off < 0x9a0; off += 64) {
+			int n = 0;
+
+			if (off >= 0x40 && off < 0x80)
+				continue;
+			if (off >= 0x440 && off < 0x4c0)
+				continue;
+			n += scnprintf(line + n, sizeof(line) - n,
+				       "VFE%d regs %04x:", vfe->id, off);
+			for (j = 0; j < 16; j++)
+				n += scnprintf(line + n, sizeof(line) - n,
+					       " %08x",
+					       readl_relaxed(vfe->base + off + j * 4));
+			dev_info(vfe->camss->dev, "%s\n", line);
+		}
+		for (off = 0x2000; off < 0x2060; off += 64) {
+			int n = 0;
+
+			n += scnprintf(line + n, sizeof(line) - n,
+				       "VFE%d regs %04x:", vfe->id, off);
+			for (j = 0; j < 16; j++)
+				n += scnprintf(line + n, sizeof(line) - n,
+					       " %08x",
+					       readl_relaxed(vfe->base + off + j * 4));
+			dev_info(vfe->camss->dev, "%s\n", line);
+		}
+		for (off = 0x2070; off < 0x2270; off += 64) {
+			int n = 0;
+
+			n += scnprintf(line + n, sizeof(line) - n,
+				       "VFE%d regs %04x:", vfe->id, off);
+			for (j = 0; j < 16; j++)
+				n += scnprintf(line + n, sizeof(line) - n,
+					       " %08x",
+					       readl_relaxed(vfe->base + off + j * 4));
+			dev_info(vfe->camss->dev, "%s\n", line);
+		}
+		{
+			static const u8 wms[] = { 3, 4, 11, 12, 13, 14, 15, 16, 17, 18, 19 };
+			int w;
+
+			for (w = 0; w < ARRAY_SIZE(wms); w++) {
+				u8 wm = wms[w];
+				u32 base = 0x2200 + wm * 0x100;
+
+				dev_info(vfe->camss->dev,
+					 "VFE%d wm%u cfg=%08x hdr=%08x img=%08x off=%08x w=%08x h=%08x pk=%08x st=%08x inc=%08x bl=%08x\n",
+					 vfe->id, wm,
+					 readl_relaxed(vfe->base + base + 0x08),
+					 readl_relaxed(vfe->base + base + 0x0c),
+					 readl_relaxed(vfe->base + base + 0x14),
+					 readl_relaxed(vfe->base + base + 0x18),
+					 readl_relaxed(vfe->base + base + 0x1c),
+					 readl_relaxed(vfe->base + base + 0x20),
+					 readl_relaxed(vfe->base + base + 0x24),
+					 readl_relaxed(vfe->base + base + 0x28),
+					 readl_relaxed(vfe->base + base + 0x58),
+					 readl_relaxed(vfe->base + base + 0x5c));
+			}
+		}
+	}
 	dev_info(vfe->camss->dev,
 		 "VFE%d PIX cfg done: tuning=%s gamma[0]=0x%x gamma[63]=0x%x comp_mask=0x%lx\n",
 		 vfe->id, t ? pix_tuning_fw : "builtin",
@@ -1651,6 +1738,9 @@ static void vfe_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
 	/* Enforce ordering between previous reg writes and reg update */
 	wmb();
 
+	if (line_id == VFE_LINE_PIX && !vfe_is_lite(vfe) &&
+	    pix_stats_en && pix_stats_lite)
+		vfe->reg_update |= BIT(5); /* CAMIF Lite / stats reg update */
 	writel_relaxed(vfe->reg_update, vfe->base + VFE_REG_UPDATE_CMD);
 
 	/* Enforce ordering between reg update and subsequent reg writes */

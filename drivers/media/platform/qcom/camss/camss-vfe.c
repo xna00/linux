@@ -990,6 +990,10 @@ void vfe_isr_comp_done(struct vfe_device *vfe, u8 comp)
 	unsigned int i;
 	int last_wm = -1;
 
+	/* Only composite group 2 holds the Y/UV pixel write masters. */
+	if (comp != 2)
+		return;
+
 	/* For multi-WM PIX outputs complete only on the last WM. */
 	for (i = 0; i < ARRAY_SIZE(vfe->wm_output_map); i++)
 		if (vfe->wm_output_map[i] == VFE_LINE_PIX)
