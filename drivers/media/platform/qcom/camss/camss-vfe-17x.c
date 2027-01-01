@@ -427,6 +427,10 @@ module_param(pix_stats_mnds_half, uint, 0644);
 MODULE_PARM_DESC(pix_stats_mnds_half,
 		 "Configure MNDS16 0xa68 output as input/2 (for <4000x3000 sensors)");
 
+static unsigned int pix_stats_bf_tele;
+module_param(pix_stats_bf_tele, uint, 0644);
+MODULE_PARM_DESC(pix_stats_bf_tele, "Use tele 2104x1184 BFStats ROI DMI table");
+
 /* Shared debugfs root for all VFE instances (vfe0_wm11.., vfe1_wm11..). */
 static struct dentry *vfe_stats_debugfs_root;
 
@@ -454,6 +458,19 @@ static const u32 vfe_bf_gamma_dmi_stock[32] = {
 	0x00801000, 0x00801200, 0x00801400, 0x00801600, 0x00801800, 0x00801a00, 0x00801c00, 0x00801e00,
 	0x00802000, 0x00802200, 0x00802400, 0x00802600, 0x00802800, 0x00802a00, 0x00802c00, 0x00802e00,
 	0x00803000, 0x00803200, 0x00803400, 0x00803600, 0x00803800, 0x00803a00, 0x00803c00, 0x07fffe00,
+};
+
+
+
+
+static const u32 vfe_bf_roi_dmi_tele[54] = {
+	0x00000000, 0x00000000, 0x0006040b, 0xc0154057, 0x0046f40b, 0xc0154057, 0x0087e40b, 0xc0154057,
+	0x00c8d40b, 0xc0154057, 0x0109c40b, 0xc0154057, 0x0146040e, 0x80154057, 0x0186f40e, 0x80154057,
+	0x01c7e40e, 0x80154057, 0x0208d40e, 0x80154057, 0x0249c40e, 0x80154057, 0x02860411, 0x40154057,
+	0x02c6f411, 0x40154057, 0x0307e411, 0x40154057, 0x0348d411, 0x40154057, 0x0389c411, 0x40154057,
+	0x03c60414, 0x00154057, 0x0406f414, 0x00154057, 0x0447e414, 0x00154057, 0x0488d414, 0x00154057,
+	0x04c9c414, 0x00154057, 0x05060416, 0xc0154057, 0x0546f416, 0xc0154057, 0x0587e416, 0xc0154057,
+	0x05c8d416, 0xc0154057, 0x0609c416, 0xc0154057, 0x00000000, 0x00000000,
 };
 
 /* Stock stats module register values (Android main capture). */
@@ -1117,10 +1134,15 @@ static void vfe_pix_stats_configure(struct vfe_device *vfe,
 	 * sel 66/67 gamma LUT); 0xae4 selects bank1 (0x12206) in stock
 	 * table.  Re-upload every stream start; DMI RAM is not shadowed.
 	 */
-	vfe_dmi_upload_bf_roi(vfe, 64, vfe_bf_roi_dmi_stock,
-			      ARRAY_SIZE(vfe_bf_roi_dmi_stock) / 2);
-	vfe_dmi_upload_bf_roi(vfe, 65, vfe_bf_roi_dmi_stock,
-			      ARRAY_SIZE(vfe_bf_roi_dmi_stock) / 2);
+	{
+		const u32 *bf_roi = pix_stats_bf_tele ?
+			vfe_bf_roi_dmi_tele : vfe_bf_roi_dmi_stock;
+
+		vfe_dmi_upload_bf_roi(vfe, 64, bf_roi,
+				      ARRAY_SIZE(vfe_bf_roi_dmi_stock) / 2);
+		vfe_dmi_upload_bf_roi(vfe, 65, bf_roi,
+				      ARRAY_SIZE(vfe_bf_roi_dmi_stock) / 2);
+	}
 	vfe_dmi_upload_lut(vfe, 66, vfe_bf_gamma_dmi_stock,
 			   ARRAY_SIZE(vfe_bf_gamma_dmi_stock));
 	vfe_dmi_upload_lut(vfe, 67, vfe_bf_gamma_dmi_stock,
