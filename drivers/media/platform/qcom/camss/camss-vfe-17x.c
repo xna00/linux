@@ -171,6 +171,22 @@
 #define		DMI_RAM_SEL_GTM10_BANK0		24
 #define		DMI_RAM_SEL_GTM10_BANK1		25
 
+/* BPCBCC50 (bad pixel / Bayer color correction), module bit 6 */
+#define VFE_BPC_CFG				(0x5c4)
+#define VFE_BPC_REGS				8
+
+/* ABF34 (adaptive Bayer filter), module bit 7 */
+#define VFE_ABF_CFG				(0x5e8)
+#define VFE_ABF_CFG2				(0x5f4)
+#define VFE_ABF_REGS2				22
+#define		DMI_RAM_SEL_ABF34_BANK0		12
+#define		DMI_RAM_SEL_ABF34_BANK1		13
+
+/* PDPC11 (phase detection pixel correction), module bit 13 */
+#define VFE_PDPC_CFG				(0xcb4)
+#define VFE_PDPC_REGS				11
+#define		DMI_RAM_SEL_PDPC11		11
+
 /* Lens shading correction (LSC34) */
 #define VFE_LSC_CFG				(0x6bc)
 #define VFE_LSC_REGS				11
@@ -321,6 +337,70 @@ static unsigned int pix_gtm_mode = 3;
 module_param(pix_gtm_mode, uint, 0644);
 MODULE_PARM_DESC(pix_gtm_mode,
 		 "GTM10 DMI upload mode: 0 word0->LO/word1->HI, 1 128xLO, 2 64xLO word1, 3 word0->HI/word1->LO (default), 4 LO-then-HI");
+
+/*
+ * BPCBCC50 / ABF34 / PDPC11. The register blocks and the shared 256-byte
+ * DMI LUT (DMI sel 11 for PDPC11, sel 12/13 for ABF34) are the stock
+ * values captured from the Android torch-on session (IMX586, WB
+ * G128/B298/R150); see docs/android-cam-capture-20261231/decoded/.
+ */
+static unsigned int pix_bpc_enable = 1;
+module_param(pix_bpc_enable, uint, 0644);
+MODULE_PARM_DESC(pix_bpc_enable, "Enable BPCBCC50 (module bit 6) with stock regs (0/1)");
+
+static unsigned int pix_pdpc_enable = 1;
+module_param(pix_pdpc_enable, uint, 0644);
+MODULE_PARM_DESC(pix_pdpc_enable, "Enable PDPC11 (module bit 13) with stock regs + DMI sel11 (0/1)");
+
+static unsigned int pix_abf_cfg_enable = 1;
+module_param(pix_abf_cfg_enable, uint, 0644);
+MODULE_PARM_DESC(pix_abf_cfg_enable,
+		 "Configure ABF34 regs 0x5e8/0x5f4 + DMI sel12/13 with stock values (0/1)");
+
+static char *pix_iq_fw;
+module_param(pix_iq_fw, charp, 0644);
+MODULE_PARM_DESC(pix_iq_fw,
+		 "Optional 256-byte firmware overriding the shared ABF/PDPC LUT");
+
+static const u32 vfe_bpc_stock[VFE_BPC_REGS] = {
+	0x00001e00, 0x000012cc, 0x0000254e, 0x00000d9f,
+	0x000006dd, 0x01000100, 0x00802040, 0x00000000,
+};
+
+static const u32 vfe_pdpc_stock[VFE_PDPC_REGS] = {
+	0x0003c001, 0x07c70084, 0x00004040, 0x40004000, 0x00200020,
+	0x000012cc, 0x0000254e, 0x00000d9f, 0x000006dd,
+	0x000c0011, 0x0bb80fa0,
+};
+
+static const u32 vfe_abf_regs2_stock[VFE_ABF_REGS2] = {
+	0x00000000, 0x00000000, 0x00000000, 0x00000000,
+	0x3a243830, 0x005f5e10, 0x028f0000, 0x0a3c05c2,
+	0x000fc8ff, 0x000fa0ff, 0x000fe4ff, 0x000fb1ff,
+	0x000fc8ff, 0x000fa0ff, 0x000fe4ff, 0x000fb1ff,
+	0x0000000a, 0x00401010, 0x0003c033, 0x004000a0,
+	0x0a00009a, 0x0a00009a,
+};
+
+/* 64 x u32 = 256 bytes, shared ABF/PDPC LUT (sha256 59edfae8...) */
+static const u32 vfe_iq_lut_stock[64] = {
+	0x00100000, 0x00100040, 0x00100080, 0x001000c0,
+	0x00170100, 0x0018015c, 0x001801bc, 0x001d021c,
+	0x001c0290, 0x00200300, 0x00200380, 0x00230400,
+	0x0024048c, 0x0026051c, 0x002705b4, 0x00270650,
+	0x002a06ec, 0x002c0794, 0x002f0844, 0x002f0900,
+	0x002f09bc, 0x00320a78, 0x00330b40, 0x00360c0c,
+	0x00360ce4, 0x00380dbc, 0x00390e9c, 0x003a0f80,
+	0x003d1068, 0x003d115c, 0x00401250, 0x00401350,
+	0x00411450, 0x00451554, 0x00441668, 0x00441778,
+	0x00471888, 0x004919a4, 0x00491ac8, 0x004f1bec,
+	0x004d1d28, 0x004b1e5c, 0x00531f88, 0x005020d4,
+	0x00542214, 0x00522364, 0x005524ac, 0x00572600,
+	0x0059275c, 0x005b28c0, 0x00582a2c, 0x005d2b8c,
+	0x005d2d00, 0x005d2e74, 0x00632fe8, 0x00633174,
+	0x00603300, 0x00663480, 0x00673618, 0x006637b4,
+	0x0067394c, 0x00693ae8, 0x006b3c8c, 0x00713e38,
+};
 
 static void vfe_pix_free_tuning(struct vfe_pix_tuning *t)
 {
@@ -805,14 +885,91 @@ static void vfe_pix_configure_isp(struct vfe_device *vfe,
 	}
 
 	/*
+	 * BPCBCC50 / ABF34 / PDPC11. Stock register values (torch-on
+	 * capture) plus the shared 256-byte DMI LUT. The LUT is uploaded
+	 * to sel 11 (PDPC11) and sel 12/13 (ABF34 banks) before the
+	 * module enable bits are set.
+	 */
+	{
+		u32 iq_lut[64];
+		const u32 *lut = vfe_iq_lut_stock;
+		const struct firmware *ifw = NULL;
+
+		if (pix_iq_fw && *pix_iq_fw) {
+			int ret = request_firmware(&ifw, pix_iq_fw, vfe->camss->dev);
+
+			if (ret == 0 && ifw->size >= 256) {
+				memcpy(iq_lut, ifw->data, sizeof(iq_lut));
+				lut = iq_lut;
+			} else {
+				dev_warn(vfe->camss->dev,
+					 "VFE%d PIX iq_lut: request_firmware(%s) failed: %d size=%zu\n",
+					 vfe->id, pix_iq_fw, ret,
+					 ifw ? ifw->size : 0);
+			}
+			if (ret == 0)
+				release_firmware(ifw);
+		}
+
+		if (pix_pdpc_enable) {
+			for (i = 0; i < VFE_PDPC_REGS; i++)
+				writel_relaxed(vfe_pdpc_stock[i],
+					       vfe->base + VFE_PDPC_CFG + i * 4);
+			vfe_dmi_upload_lut(vfe, DMI_RAM_SEL_PDPC11, lut, 64);
+			dev_info(vfe->camss->dev,
+				 "VFE%d PIX pdpc11 regs 0x%x..0x%x lut[0]=%08x dmi_addr=0x%x\n",
+				 vfe->id,
+				 readl_relaxed(vfe->base + VFE_PDPC_CFG),
+				 readl_relaxed(vfe->base + VFE_PDPC_CFG +
+					       (VFE_PDPC_REGS - 1) * 4),
+				 lut[0],
+				 readl_relaxed(vfe->base + VFE_DMI_ADDR));
+		}
+
+		if (pix_abf_cfg_enable) {
+			/* bank bit 1 selects DMI sel13; upload to both banks */
+			writel_relaxed(0x0636300f, vfe->base + VFE_ABF_CFG);
+			for (i = 0; i < VFE_ABF_REGS2; i++)
+				writel_relaxed(vfe_abf_regs2_stock[i],
+					       vfe->base + VFE_ABF_CFG2 + i * 4);
+			vfe_dmi_upload_lut(vfe, DMI_RAM_SEL_ABF34_BANK0, lut, 64);
+			vfe_dmi_upload_lut(vfe, DMI_RAM_SEL_ABF34_BANK1, lut, 64);
+			dev_info(vfe->camss->dev,
+				 "VFE%d PIX abf34 cfg=0x%08x r0=%08x r4=%08x r19=%08x\n",
+				 vfe->id,
+				 readl_relaxed(vfe->base + VFE_ABF_CFG),
+				 readl_relaxed(vfe->base + VFE_ABF_CFG2),
+				 readl_relaxed(vfe->base + VFE_ABF_CFG2 + 4 * 4),
+				 readl_relaxed(vfe->base + VFE_ABF_CFG2 + 19 * 4));
+		}
+
+		if (pix_bpc_enable) {
+			for (i = 0; i < VFE_BPC_REGS; i++)
+				writel_relaxed(vfe_bpc_stock[i],
+					       vfe->base + VFE_BPC_CFG + i * 4);
+			dev_info(vfe->camss->dev,
+				 "VFE%d PIX bpcbcc50 r0=%08x r1=%08x r5=%08x r6=%08x\n",
+				 vfe->id,
+				 readl_relaxed(vfe->base + VFE_BPC_CFG),
+				 readl_relaxed(vfe->base + VFE_BPC_CFG + 4),
+				 readl_relaxed(vfe->base + VFE_BPC_CFG + 5 * 4),
+				 readl_relaxed(vfe->base + VFE_BPC_CFG + 6 * 4));
+		}
+	}
+
+	/*
 	 * Module enables.
 	 * LENS_EN: DEMUX(2) + DEMO(10) + BLACK_LEVEL(11) + LINEARIZATION(1
-	 *   when LUT is loaded) + LSC34(8 when mesh is loaded).
-	 * COLOR_EN: COLOR_CORRECT(1) + RGB_LUT(3).
+	 *   when LUT is loaded) + BPCBCC50(6) + ABF34(7) + LSC34(8 when
+	 *   mesh is loaded) + PDPC11(13).
+	 * COLOR_EN: COLOR_CORRECT(1) + GTM10(2) + RGB_LUT(3).
 	 * ZOOM_EN: Y_SCALER(0) + UV_SCALER(3) + Y_CROP(4).
 	 */
 	writel_relaxed((have_lin ? 0x00000c06 : 0x00000c04) | BIT(7) |
-		       (have_lsc ? BIT(8) : 0) | pix_lens_en_extra,
+		       (pix_bpc_enable ? BIT(6) : 0) |
+		       (have_lsc ? BIT(8) : 0) |
+		       (pix_pdpc_enable ? BIT(13) : 0) |
+		       pix_lens_en_extra,
 		       vfe->base + VFE_MODULE_EN);
 	dev_info(vfe->camss->dev, "VFE%d PIX module_en=0x%08x\n",
 		 vfe->id, readl_relaxed(vfe->base + VFE_MODULE_EN));
