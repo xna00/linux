@@ -9,6 +9,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/crux_shutdown.h>
 #include <linux/version.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
@@ -2477,6 +2478,7 @@ static int dwc3_probe(struct platform_device *pdev)
 	struct resource *res;
 	struct dwc3 *dwc;
 
+	crux_pon_boot_mark(0x38);
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	if (!res) {
 		dev_err(&pdev->dev, "missing memory resource\n");
@@ -2552,6 +2554,7 @@ static int dwc3_core_init_for_resume(struct dwc3 *dwc)
 	if (ret)
 		goto disable_clks;
 
+	crux_pon_boot_mark(0x39);
 	return 0;
 
 disable_clks:

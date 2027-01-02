@@ -10,6 +10,7 @@
 
 #include <linux/clk.h>
 #include <linux/crux_esoc.h>
+#include <linux/crux_shutdown.h>
 #include <linux/crc8.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
@@ -2501,6 +2502,7 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 	struct dw_pcie *pci;
 	int ret, irq;
 
+	crux_pon_boot_mark(0x36);
 	pcie_cfg = of_device_get_match_data(dev);
 	if (!pcie_cfg) {
 		dev_err(dev, "No platform data\n");
@@ -2683,6 +2685,7 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 	if (pcie->mhi)
 		qcom_pcie_init_debugfs(pcie);
 
+	crux_pon_boot_mark(0x37);
 	return 0;
 
 err_host_deinit:

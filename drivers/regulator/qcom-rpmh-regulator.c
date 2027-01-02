@@ -5,6 +5,7 @@
 #define pr_fmt(fmt) "%s: " fmt, __func__
 
 #include <linux/bits.h>
+#include <linux/crux_shutdown.h>
 #include <linux/err.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -1848,6 +1849,7 @@ static int rpmh_regulator_probe(struct platform_device *pdev)
 	const char *pmic_id;
 	int ret;
 
+	crux_pon_boot_mark(0x30);
 	vreg_data = of_device_get_match_data(dev);
 	if (!vreg_data)
 		return -ENODEV;
@@ -1875,6 +1877,7 @@ static int rpmh_regulator_probe(struct platform_device *pdev)
 
 	}
 
+	crux_pon_boot_mark(0x31);
 	return 0;
 }
 

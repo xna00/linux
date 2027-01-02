@@ -976,7 +976,11 @@ static int crux_restart(struct sys_off_data *data)
 			 crux_pshold_pa);
 		crux_shutdown_report("agent", "warm reset: PS_HOLD low @%#lx",
 				     crux_pshold_pa);
-		crux_halt_pmic_arbiter();
+		/*
+		 * [crux 2027-01-02] 不再在 warm reset 前 halt PMIC arbiter：
+		 * SCM 把 arbiter 停掉后，下一轮 warm boot 的 RPMh/SPMI 偶发
+		 * 极慢（regulator 0.8s、UFS 97s，甚至卡在 Mi logo）。
+		 */
 		crux_boot_mark(CRUX_BOOT_MARK_RESET_CUT);
 		writel(0, crux_pshold);
 		for (;;)

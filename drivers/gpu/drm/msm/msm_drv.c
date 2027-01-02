@@ -1265,6 +1265,7 @@ static int __init msm_drm_register(void)
 		return -EINVAL;
 
 	crux_boot_mark(CRUX_BOOT_MARK_MSM_DRM);
+	crux_pon_boot_mark(0x02);
 	DBG("init");
 	msm_mdp_register();
 	msm_dpu_register();

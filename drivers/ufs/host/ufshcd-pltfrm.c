@@ -9,6 +9,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/crux_shutdown.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
@@ -652,6 +653,7 @@ int ufshcd_pltfrm_init(struct platform_device *pdev,
 	int irq, err;
 	struct device *dev = &pdev->dev;
 
+	crux_pon_boot_mark(0x20);
 	mmio_base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(mmio_base))
 		return PTR_ERR(mmio_base);
@@ -721,6 +723,7 @@ int ufshcd_pltfrm_init(struct platform_device *pdev,
 		pm_runtime_put_noidle(dev);
 		return err;
 	}
+	crux_pon_boot_mark(0x21);
 
 	return 0;
 }

@@ -19,6 +19,7 @@
 #include <linux/proc_fs.h>
 #include <linux/binfmts.h>
 #include <linux/kernel.h>
+#include <linux/crux_shutdown.h>
 #include <linux/syscalls.h>
 #include <linux/stackprotector.h>
 #include <linux/string.h>
@@ -1635,10 +1636,12 @@ static int __ref kernel_init(void *unused)
 
 	kernel_init_freeable();
 	pr_emerg("CRUX| init: freeable done\n");
+	crux_pon_boot_mark(0x11);
 	pr_emerg("CRUX| init: async_sync begin\n");
 	/* need to finish all async __init code before freeing the memory */
 	async_synchronize_full();
 	pr_emerg("CRUX| init: async_sync done\n");
+	crux_pon_boot_mark(0x12);
 
 	system_state = SYSTEM_FREEING_INITMEM;
 	kprobe_free_init_mem();
@@ -1663,6 +1666,7 @@ static int __ref kernel_init(void *unused)
 	do_sysctl_args();
 
 	if (ramdisk_execute_command) {
+		crux_pon_boot_mark(0x13);
 		pr_emerg("CRUX| init: exec %s\n", ramdisk_execute_command);
 		ret = run_init_process(ramdisk_execute_command);
 		if (!ret)
@@ -1753,6 +1757,7 @@ static noinline void __init kernel_init_freeable(void)
 	pr_emerg("CRUX| freeable: do_basic_setup begin\n");
 	do_basic_setup();
 	pr_emerg("CRUX| freeable: do_basic_setup done\n");
+	crux_pon_boot_mark(0x10);
 
 	kunit_run_all_tests();
 

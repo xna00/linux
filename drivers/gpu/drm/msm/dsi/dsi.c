@@ -174,6 +174,7 @@ static int dsi_dev_probe(struct platform_device *pdev)
 	struct msm_dsi *msm_dsi;
 
 	crux_boot_mark(CRUX_BOOT_MARK_DSI_PROBE);
+	crux_pon_boot_mark(0x03);
 	DBG("");
 	msm_dsi = dsi_init(pdev);
 	if (IS_ERR(msm_dsi)) {
@@ -185,6 +186,7 @@ static int dsi_dev_probe(struct platform_device *pdev)
 	}
 
 	crux_boot_mark(CRUX_BOOT_MARK_DSI_PROBED);
+	crux_pon_boot_mark(0x04);
 	return 0;
 }
 

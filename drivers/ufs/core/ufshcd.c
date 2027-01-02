@@ -32,6 +32,7 @@
 #include <scsi/scsi_eh.h>
 #include <scsi/scsi_tcq.h>
 #include <linux/crux_dep.h>
+#include <linux/crux_shutdown.h>
 #include "ufshcd-priv.h"
 #include <ufs/ufs_quirks.h>
 #include <ufs/unipro.h>
@@ -9638,6 +9639,7 @@ static void ufshcd_async_scan(void *data, async_cookie_t cookie)
 	ktime_t probe_start;
 	int ret;
 
+	crux_pon_boot_mark(0x22);
 	down(&hba->host_sem);
 	/* Initialize hba, detect and initialize UFS device */
 	probe_start = ktime_get();
@@ -9653,6 +9655,7 @@ static void ufshcd_async_scan(void *data, async_cookie_t cookie)
 out:
 	ufshcd_release(hba);
 	pm_runtime_put_sync(hba->dev);
+	crux_pon_boot_mark(0x23);
 
 	if (ret)
 		dev_err(hba->dev, "%s failed: %d\n", __func__, ret);

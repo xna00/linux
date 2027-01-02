@@ -5,6 +5,7 @@
 
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
+#include <linux/crux_shutdown.h>
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/io.h>
@@ -6320,6 +6321,7 @@ static int qmp_pcie_probe(struct platform_device *pdev)
 	struct qmp_pcie *qmp;
 	int ret;
 
+	crux_pon_boot_mark(0x32);
 	qmp = devm_kzalloc_obj(dev, *qmp);
 	if (!qmp)
 		return -ENOMEM;
@@ -6374,6 +6376,7 @@ static int qmp_pcie_probe(struct platform_device *pdev)
 	of_node_put(np);
 
 	phy_provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
+	crux_pon_boot_mark(0x33);
 
 	return PTR_ERR_OR_ZERO(phy_provider);
 

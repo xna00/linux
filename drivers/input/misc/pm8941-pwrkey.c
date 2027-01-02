@@ -39,6 +39,8 @@
 
 #define PON_PS_HOLD_RST_CTL		0x5a
 #define PON_PS_HOLD_RST_CTL2		0x5b
+#define PON_XVDD_RB_SPARE		0x8e
+#define PON_BOOT_MARK_MASK		0x7f
 #define  PON_PS_HOLD_ENABLE		BIT(7)
 #define  PON_PS_HOLD_TYPE_MASK		0x0f
 #define  PON_PS_HOLD_TYPE_WARM_RESET	1
@@ -89,6 +91,21 @@ struct pm8941_pwrkey {
  * [crux 2026-10-11] 关机代理“最后期限”出口要用的那台 PON，在 probe 末尾登记。
  */
 static struct pm8941_pwrkey *crux_pwrkey;
+
+/*
+ * [crux 2027-01-02] 启动阶段留痕：写 PMIC PON 的 XVDD_RB_SPARE（0x8e，低 7 位），
+ * 该寄存器在 AP warm reset 后仍保留。用它区分“卡在 ABL”与“内核已起但卡在显示”。
+ * bit7 是 UVLO dload 位，保持不动。
+ */
+void crux_pon_boot_mark(u8 stage)
+{
+	if (!crux_pwrkey || !crux_pwrkey->regmap)
+		return;
+	regmap_update_bits(crux_pwrkey->regmap,
+			   crux_pwrkey->baseaddr + PON_XVDD_RB_SPARE,
+			   PON_BOOT_MARK_MASK, stage & PON_BOOT_MARK_MASK);
+}
+EXPORT_SYMBOL_GPL(crux_pon_boot_mark);
 
 static void crux_pon_apply_type(struct pm8941_pwrkey *pwrkey,
 				unsigned int reset_type);
@@ -273,6 +290,16 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
 	}
 	pwrkey->baseaddr = be32_to_cpup(addr);
 
+	if (!strcmp(pwrkey->data->name, "pm8941_pwrkey")) {
+		unsigned int prev = 0;
+
+		if (!regmap_read(pwrkey->regmap,
+				 pwrkey->baseaddr + PON_XVDD_RB_SPARE, &prev))
+			dev_info(&pdev->dev,
+				 "[crux] pon boot mark: previous=0x%02x\n",
+				 prev & PON_BOOT_MARK_MASK);
+	}
+
 	if (pwrkey->data->has_pon_pbs) {
 		/* PON_PBS base address is optional */
 		addr = of_get_address(regmap_node, 1, NULL, NULL);
@@ -391,6 +418,8 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
 
 	/* [crux 2026-10-11] 登记给关机代理的最后期限用 */
 	crux_pwrkey = pwrkey;
+	if (!strcmp(pwrkey->data->name, "pm8941_pwrkey"))
+		crux_pon_boot_mark(0x01);
 	return 0;
 }
 

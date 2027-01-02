@@ -99,6 +99,8 @@ void crux_halt_pmic_arbiter(void);
 void crux_boot_mark(u32 stage);
 /* 把阶段追加到 rootfs 的 /var/log/crux-boot-stage（rootfs 已挂载后可用） */
 void crux_boot_note(const char *tag);
+/* PMIC PON 常电寄存器留痕（扛得住 warm reset；0=无，1=pwrkey probe，2=msm_drm，3/4=dsi） */
+void crux_pon_boot_mark(u8 stage);
 
 /*
  * [crux 2026-09-25] X50 链路状态（只读 RC 本地寄存器，不产生端点 MMIO）。

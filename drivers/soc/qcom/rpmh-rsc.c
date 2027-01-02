@@ -13,6 +13,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/list.h>
@@ -656,10 +657,55 @@ static int claim_tcs_for_req(struct rsc_drv *drv, struct tcs_group *tcs,
  *
  * Return: 0 on success, -EINVAL on error.
  */
+/*
+ * [crux 2027-01-02] 清理所有 TCS 硬件状态（probe 时和 timeout 回收时用）。
+ * 上一轮 warm reset 留下的 TCS CMD_ENABLE/CONTROL/IRQ 状态会让新内核的
+ * RPMh 请求超时，进而把整个启动拖慢/卡死。
+ */
+static void rpmh_rsc_clear_tcs(struct rsc_drv *drv)
+{
+	int i, j, ncpt = drv->tcs[ACTIVE_TCS].ncpt;
+	u32 irq_status;
+
+	if (ncpt <= 0)
+		ncpt = MAX_CMDS_PER_TCS;
+
+	for (i = 0; i < drv->num_tcs; i++) {
+		for (j = 0; j < ncpt; j++)
+			read_tcs_cmd(drv, drv->regs[RSC_DRV_CMD_STATUS], i, j);
+		write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_WAIT_FOR_CMPL], i, 0);
+		write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], i, 0);
+		write_tcs_reg(drv, drv->regs[RSC_DRV_CONTROL], i, 0);
+	}
+
+	irq_status = readl(drv->tcs_base + drv->regs[RSC_DRV_IRQ_STATUS]);
+	if (irq_status)
+		writel(irq_status, drv->tcs_base + drv->regs[RSC_DRV_IRQ_CLEAR]);
+}
+
+void rpmh_rsc_reclaim_timeout(struct rsc_drv *drv)
+{
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&drv->lock, flags);
+	for_each_set_bit(i, drv->tcs_in_use, drv->num_tcs) {
+		write_tcs_reg(drv, drv->regs[RSC_DRV_CONTROL], i, 0);
+		write_tcs_reg(drv, drv->regs[RSC_DRV_CMD_ENABLE], i, 0);
+		writel_relaxed(BIT(i), drv->tcs_base +
+			       drv->regs[RSC_DRV_IRQ_CLEAR]);
+		clear_bit(i, drv->tcs_in_use);
+	}
+	spin_unlock_irqrestore(&drv->lock, flags);
+	wake_up(&drv->tcs_wait);
+}
+EXPORT_SYMBOL_GPL(rpmh_rsc_reclaim_timeout);
+
 int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
 {
 	struct tcs_group *tcs;
-	int tcs_id;
+	unsigned long timeout = msecs_to_jiffies(10000);
+	int tcs_id = -1;
 
 	might_sleep();
 
@@ -669,10 +715,18 @@ int rpmh_rsc_send_data(struct rsc_drv *drv, const struct tcs_request *msg)
 
 	spin_lock_irq(&drv->lock);
 
-	/* Wait forever for a free tcs. It better be there eventually! */
-	wait_event_lock_irq(drv->tcs_wait,
-			    (tcs_id = claim_tcs_for_req(drv, tcs, msg)) >= 0,
-			    drv->lock);
+	/*
+	 * [crux 2027-01-02] 原来 wait_event_lock_irq 无限等；一旦某个 TCS
+	 * 超时没被回收，后续请求就永久卡住（IRQ 关着，无日志）。加超时并回收。
+	 */
+	if (!wait_event_lock_irq_timeout(drv->tcs_wait,
+			(tcs_id = claim_tcs_for_req(drv, tcs, msg)) >= 0,
+			drv->lock, timeout)) {
+		spin_unlock_irq(&drv->lock);
+		pr_err("%s: timed out waiting for free TCS\n", drv->name);
+		rpmh_rsc_reclaim_timeout(drv);
+		return -ETIMEDOUT;
+	}
 
 	tcs->req[tcs_id - tcs->offset] = msg;
 	set_bit(tcs_id, drv->tcs_in_use);
@@ -1107,6 +1161,9 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
 	ret = rpmh_probe_tcs_config(pdev, drv);
 	if (ret)
 		return ret;
+
+	/* [crux 2027-01-02] 清掉上一轮（warm reset/引导器）残留的 TCS 状态 */
+	rpmh_rsc_clear_tcs(drv);
 
 	spin_lock_init(&drv->lock);
 	init_waitqueue_head(&drv->tcs_wait);

@@ -6193,9 +6193,26 @@ static int fts_probe(struct spi_device *client)
 	if (error < OK)
 		pr_err("Error: can not create /proc file!\n");
 
-	if (info->fwu_workqueue)
+	/* [crux 2027-01-02] st,disable-auto-fw-update 时不要排 fw_update 工作：
+	 * 该工作仍会做 CRC/system reset/sensing，IC 不响应时每次 I2C 超时
+	 * 会把 warm reset 后的启动拖到 1~3 分钟。改为 probe 末尾直接
+	 * init_sensing（装 IRQ + 开 sensing），不再走 fw_update 的重试链。
+	 */
+	if (!info->board->auto_fw_update) {
+		pr_info("[FTS] auto fw update disabled, init sensing directly\n");
+		error = fts_init_sensing(info);
+		if (error < OK) {
+			pr_err("[FTS] direct init_sensing failed: %08X\n", error);
+			error = fts_sense_retry_cold(info);
+			if (error < OK)
+				pr_err("[FTS] direct cold retry failed: %08X\n", error);
+		}
+		if (error >= OK)
+			fts_set_baseline_adaptation(info, false);
+	} else if (info->fwu_workqueue) {
 		queue_delayed_work(info->fwu_workqueue, &info->fwu_work,
 				   msecs_to_jiffies(EXP_FN_WORK_DELAY_MS));
+	}
 
 	if (health_check_ms)
 		queue_delayed_work(info->event_wq, &info->health_work,
