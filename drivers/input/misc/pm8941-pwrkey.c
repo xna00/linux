@@ -90,35 +90,15 @@ struct pm8941_pwrkey {
  */
 static struct pm8941_pwrkey *crux_pwrkey;
 
+static void crux_pon_apply_type(struct pm8941_pwrkey *pwrkey,
+				unsigned int reset_type);
+
 static int pm8941_reboot_notify(struct notifier_block *nb,
 				unsigned long code, void *unused)
 {
 	struct pm8941_pwrkey *pwrkey = container_of(nb, struct pm8941_pwrkey,
 						    reboot_notifier);
-	unsigned int enable_reg;
 	unsigned int reset_type;
-	int error;
-
-	/* PMICs with revision 0 have the enable bit in same register as ctrl */
-	if (pwrkey->revision == 0)
-		enable_reg = PON_PS_HOLD_RST_CTL;
-	else
-		enable_reg = PON_PS_HOLD_RST_CTL2;
-
-	error = regmap_update_bits(pwrkey->regmap,
-				   pwrkey->baseaddr + enable_reg,
-				   PON_PS_HOLD_ENABLE,
-				   0);
-	if (error)
-		dev_err(pwrkey->dev,
-			"unable to clear ps hold reset enable: %d\n",
-			error);
-
-	/*
-	 * Updates of PON_PS_HOLD_ENABLE requires 3 sleep cycles between
-	 * writes.
-	 */
-	usleep_range(100, 1000);
 
 	switch (code) {
 	case SYS_HALT:
@@ -127,28 +107,21 @@ static int pm8941_reboot_notify(struct notifier_block *nb,
 		break;
 	case SYS_RESTART:
 	default:
-		if (reboot_mode == REBOOT_WARM)
+		if (reboot_mode == REBOOT_WARM ||
+		    crux_shutdown_warm_restart())
 			reset_type = PON_PS_HOLD_TYPE_WARM_RESET;
 		else
 			reset_type = PON_PS_HOLD_TYPE_HARD_RESET;
 		break;
 	}
 
-	error = regmap_update_bits(pwrkey->regmap,
-				   pwrkey->baseaddr + PON_PS_HOLD_RST_CTL,
-				   PON_PS_HOLD_TYPE_MASK,
-				   reset_type);
-	if (error)
-		dev_err(pwrkey->dev, "unable to set ps hold reset type: %d\n",
-			error);
-
-	error = regmap_update_bits(pwrkey->regmap,
-				   pwrkey->baseaddr + enable_reg,
-				   PON_PS_HOLD_ENABLE,
-				   PON_PS_HOLD_ENABLE);
-	if (error)
-		dev_err(pwrkey->dev, "unable to re-set enable: %d\n", error);
-
+	/*
+	 * [crux 2027-01-02] 必须在 device_shutdown 之前把 PON type 配好：
+	 * reboot notifier 跑在 kernel_restart_prepare() 的最前面，SPMI/PMIC
+	 * 还在；以前放在 crux_restart（device_shutdown 之后）偶尔会读回
+	 * HARD，导致下一轮 PON 0x8c2=00。
+	 */
+	crux_pon_apply_type(pwrkey, reset_type);
 	return NOTIFY_DONE;
 }
 
@@ -495,59 +468,89 @@ MODULE_DESCRIPTION("PM8941 Power Key driver");
 MODULE_LICENSE("GPL v2");
 
 /*
- * [crux 2026-10-11] 关机代理“最后期限”出口：断电前把 PON 的 PS_HOLD 动作定向
- * 配好（shutdown / hard reset），免得该关机却做成了硬复位。
+ * [crux] 把 PON 的 PS_HOLD 动作定向配好（shutdown / hard reset / warm reset）。
+ * PM8150（rev>=1）上 type 位在 RST_CTL(0x5a)，enable 位在 RST_CTL2(0x5b)；
+ * 下游 qpnp-power-on 与主线 pm8941_reboot_notify 都是这个布局。
  * 会睡眠（3 个 sleep 周期的时序要求），只能从进程上下文调用。
  */
-void crux_pon_force_type(bool shutdown)
+static void crux_pon_apply_type(struct pm8941_pwrkey *pwrkey,
+				unsigned int reset_type)
 {
-	struct pm8941_pwrkey *pwrkey = crux_pwrkey;
-	unsigned int enable_reg, reset_type, rd = 0;
-	int error;
+	unsigned int enable_reg, rd = 0, rd2 = 0;
+	int error, attempt;
 
 	if (!pwrkey || !pwrkey->regmap)
 		return;
 
 	enable_reg = pwrkey->revision == 0 ? PON_PS_HOLD_RST_CTL :
 		PON_PS_HOLD_RST_CTL2;
-	reset_type = shutdown ? PON_PS_HOLD_TYPE_SHUTDOWN :
-		PON_PS_HOLD_TYPE_HARD_RESET;
 
-	error = regmap_update_bits(pwrkey->regmap,
-				   pwrkey->baseaddr + enable_reg,
-				   PON_PS_HOLD_ENABLE, 0);
-	if (error)
-		dev_err(pwrkey->dev, "[crux] pon-force clear enable: %d\n",
-			error);
+	for (attempt = 0; attempt < 3; attempt++) {
+		error = regmap_update_bits(pwrkey->regmap,
+					   pwrkey->baseaddr + enable_reg,
+					   PON_PS_HOLD_ENABLE, 0);
+		if (error)
+			dev_err(pwrkey->dev,
+				"[crux] pon-force clear enable: %d\n", error);
 
-	usleep_range(100, 1000);
+		usleep_range(100, 1000);
 
-	/*
-	 * [crux 2026-10-19] type 必须写进 enable 所在的同一个寄存器：
-	 * PMIC revision 0 用 RST_CTL(0x5a)，revision>=1 用 RST_CTL2(0x5b)。
-	 * 原来固定写 RST_CTL，在 SM8150（PM8150, rev>=1）上等于没改类型，
-	 * 于是拉低 PS_HOLD 仍然走 hard reset —— 关机变成重启。
-	 */
-	error = regmap_update_bits(pwrkey->regmap,
-				   pwrkey->baseaddr + enable_reg,
-				   PON_PS_HOLD_TYPE_MASK, reset_type);
-	if (error)
-		dev_err(pwrkey->dev, "[crux] pon-force set type: %d\n", error);
+		error = regmap_update_bits(pwrkey->regmap,
+					   pwrkey->baseaddr + PON_PS_HOLD_RST_CTL,
+					   PON_PS_HOLD_TYPE_MASK, reset_type);
+		if (error)
+			dev_err(pwrkey->dev,
+				"[crux] pon-force set type: %d\n", error);
 
-	error = regmap_update_bits(pwrkey->regmap,
-				   pwrkey->baseaddr + enable_reg,
-				   PON_PS_HOLD_ENABLE, PON_PS_HOLD_ENABLE);
-	if (error)
-		dev_err(pwrkey->dev, "[crux] pon-force re-enable: %d\n",
-			error);
+		usleep_range(100, 1000);
 
-	if (!regmap_read(pwrkey->regmap,
-			 pwrkey->baseaddr + enable_reg, &rd))
-		crux_shutdown_report("pon-force",
-				     "RST_CTL=0x%02x type=%u want=%u %s",
-				     rd, rd & PON_PS_HOLD_TYPE_MASK,
-				     reset_type,
-				     (rd & PON_PS_HOLD_TYPE_MASK) == reset_type ?
-				     "ok" : "MISMATCH");
+		error = regmap_update_bits(pwrkey->regmap,
+					   pwrkey->baseaddr + enable_reg,
+					   PON_PS_HOLD_ENABLE, PON_PS_HOLD_ENABLE);
+		if (error)
+			dev_err(pwrkey->dev,
+				"[crux] pon-force re-enable: %d\n", error);
+
+		usleep_range(1000, 2000);
+
+		rd = 0;
+		if (!regmap_read(pwrkey->regmap,
+				 pwrkey->baseaddr + PON_PS_HOLD_RST_CTL, &rd) &&
+		    (rd & PON_PS_HOLD_TYPE_MASK) == reset_type)
+			break;
+
+		dev_warn(pwrkey->dev,
+			 "[crux] pon-force type mismatch (attempt %d): RST_CTL=0x%02x want=%u\n",
+			 attempt, rd, reset_type);
+	}
+
+	regmap_read(pwrkey->regmap, pwrkey->baseaddr + PON_PS_HOLD_RST_CTL2, &rd2);
+	dev_info(pwrkey->dev,
+		 "[crux] pon-force RST_CTL=0x%02x RST_CTL2=0x%02x type=%u want=%u %s\n",
+		 rd, rd2, rd & PON_PS_HOLD_TYPE_MASK, reset_type,
+		 (rd & PON_PS_HOLD_TYPE_MASK) == reset_type ? "ok" : "MISMATCH");
+	crux_shutdown_report("pon-force",
+			     "RST_CTL=0x%02x RST_CTL2=0x%02x type=%u want=%u %s",
+			     rd, rd2, rd & PON_PS_HOLD_TYPE_MASK, reset_type,
+			     (rd & PON_PS_HOLD_TYPE_MASK) == reset_type ?
+			     "ok" : "MISMATCH");
+}
+
+/*
+ * [crux 2026-10-11] 关机代理“最后期限”出口：断电前把 PON 的 PS_HOLD 动作定向
+ * 配好（shutdown / hard reset），免得该关机却做成了硬复位。
+ */
+void crux_pon_force_type(bool shutdown)
+{
+	crux_pon_apply_type(crux_pwrkey,
+			    shutdown ? PON_PS_HOLD_TYPE_SHUTDOWN :
+				       PON_PS_HOLD_TYPE_HARD_RESET);
 }
 EXPORT_SYMBOL_GPL(crux_pon_force_type);
+
+/* [crux] warm reset：保留 DDR/ramoops，便于 reboot 后保留 pstore 日志。 */
+void crux_pon_force_warm_reset(void)
+{
+	crux_pon_apply_type(crux_pwrkey, PON_PS_HOLD_TYPE_WARM_RESET);
+}
+EXPORT_SYMBOL_GPL(crux_pon_force_warm_reset);

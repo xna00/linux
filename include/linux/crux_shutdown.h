@@ -71,8 +71,34 @@ void crux_shutdown_set_verdict_sink(crux_shutdown_verdict_fn fn);
 void crux_shutdown_mark_fts_parked(unsigned int bits);
 
 void crux_pon_force_type(bool shutdown);
+void crux_pon_force_warm_reset(void);
+bool crux_shutdown_warm_restart(void);
 void crux_pshold_cut(void);
 void crux_halt_pmic_arbiter(void);
+
+/*
+ * [crux 2027-01-02] 启动阶段落痕：写到 IMEM 的独立字（crux_parked + 8），
+ * 扛得住 warm reset / 真断电。下一轮最早的 postcore initcall 会读出上一轮的值，
+ * 用来判断软重启卡住时究竟走到哪一步。
+ */
+#define CRUX_BOOT_MARK_EARLY		0x0001
+#define CRUX_BOOT_MARK_AGENT		0x0010
+#define CRUX_BOOT_MARK_MSM_DRM		0x00e0
+#define CRUX_BOOT_MARK_DSI_PROBE	0x00f0
+#define CRUX_BOOT_MARK_DSI_PROBED	0x00f1
+#define CRUX_BOOT_MARK_PANEL_PROBE	0x0100
+#define CRUX_BOOT_MARK_PANEL_PROBED	0x0101
+#define CRUX_BOOT_MARK_PANEL_PREPARE	0x0110
+#define CRUX_BOOT_MARK_PANEL_PREPARED	0x0111
+#define CRUX_BOOT_MARK_PANEL_ENABLE	0x0120
+#define CRUX_BOOT_MARK_PANEL_ENABLED	0x0121
+#define CRUX_BOOT_MARK_INITRAMFS	0x0200
+#define CRUX_BOOT_MARK_USERSPACE	0x0300
+#define CRUX_BOOT_MARK_REBOOT_NOTIFY	0xfffe
+#define CRUX_BOOT_MARK_RESET_CUT	0xffff
+void crux_boot_mark(u32 stage);
+/* 把阶段追加到 rootfs 的 /var/log/crux-boot-stage（rootfs 已挂载后可用） */
+void crux_boot_note(const char *tag);
 
 /*
  * [crux 2026-09-25] X50 链路状态（只读 RC 本地寄存器，不产生端点 MMIO）。

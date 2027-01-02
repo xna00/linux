@@ -5,6 +5,7 @@
 
 #include "dsi.h"
 
+#include <linux/crux_shutdown.h>
 #include <drm/drm_panel.h>
 
 bool msm_dsi_is_cmd_mode(struct msm_dsi *msm_dsi)
@@ -172,6 +173,7 @@ static int dsi_dev_probe(struct platform_device *pdev)
 {
 	struct msm_dsi *msm_dsi;
 
+	crux_boot_mark(CRUX_BOOT_MARK_DSI_PROBE);
 	DBG("");
 	msm_dsi = dsi_init(pdev);
 	if (IS_ERR(msm_dsi)) {
@@ -182,6 +184,7 @@ static int dsi_dev_probe(struct platform_device *pdev)
 			return PTR_ERR(msm_dsi);
 	}
 
+	crux_boot_mark(CRUX_BOOT_MARK_DSI_PROBED);
 	return 0;
 }
 

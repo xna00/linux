@@ -7,6 +7,7 @@
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/err.h>
+#include <linux/export.h>
 #include <linux/interrupt.h>
 #include <linux/mfd/syscon.h>
 #include <linux/of.h>
@@ -250,6 +251,15 @@ void crux_rec_dump(void)
 		off += l;
 	}
 }
+EXPORT_SYMBOL_GPL(crux_rec_dump);
+
+static void (*crux_panel_frames_ready_cb)(void);
+
+void crux_dsi_register_panel_frames_ready(void (*cb)(void))
+{
+	crux_panel_frames_ready_cb = cb;
+}
+EXPORT_SYMBOL_GPL(crux_dsi_register_panel_frames_ready);
 
 static inline u32 dsi_read(struct msm_dsi_host *msm_host, u32 reg)
 {
@@ -1746,8 +1756,6 @@ static void dsi_error(struct msm_dsi_host *msm_host)
 	queue_work(msm_host->workqueue, &msm_host->err_work);
 }
 
-extern void crux_panel_frames_ready(void);
-
 static irqreturn_t dsi_host_irq(int irq, void *ptr)
 {
 	struct msm_dsi_host *msm_host = ptr;
@@ -1778,8 +1786,9 @@ static irqreturn_t dsi_host_irq(int irq, void *ptr)
 		static int crux_frames;
 
 		complete(&msm_host->dma_comp);
-		if (crux_frames < 30 && ++crux_frames == 30)
-			crux_panel_frames_ready();
+		if (crux_frames < 30 && ++crux_frames == 30 &&
+		    crux_panel_frames_ready_cb)
+			crux_panel_frames_ready_cb();
 	}
 
 	return IRQ_HANDLED;

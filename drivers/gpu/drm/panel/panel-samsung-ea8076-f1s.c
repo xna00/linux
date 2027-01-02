@@ -4,7 +4,9 @@
 //   Copyright (c) 2013, The Linux Foundation. All rights reserved. (FIXME)
 
 #include <linux/backlight.h>
+#include <linux/crux_shutdown.h>
 void crux_rec_dump(void); /* [crux] 录制转储 */
+extern void crux_dsi_register_panel_frames_ready(void (*cb)(void));
 #include <linux/mutex.h>
 #include <linux/regulator/consumer.h>
 #include <linux/workqueue.h>
@@ -261,11 +263,15 @@ static int samsung_ea8076_f1s_prepare(struct drm_panel *panel)
 	struct samsung_ea8076_f1s *ctx = to_samsung_ea8076_f1s(panel);
 	int ret;
 
+	crux_boot_mark(CRUX_BOOT_MARK_PANEL_PREPARE);
+	crux_boot_note("panel-prepare-start");
 	ret = samsung_ea8076_f1s_power_on(ctx);
 	if (ret < 0)
 		return ret;
 
 	samsung_ea8076_f1s_reset(ctx);
+	crux_boot_mark(CRUX_BOOT_MARK_PANEL_PREPARED);
+	crux_boot_note("panel-prepare-done");
 
 	return 0;
 }
@@ -276,12 +282,16 @@ static int samsung_ea8076_f1s_enable(struct drm_panel *panel)
 	struct device *dev = &ctx->dsi->dev;
 	int ret;
 
+	crux_boot_mark(CRUX_BOOT_MARK_PANEL_ENABLE);
+	crux_boot_note("panel-enable-start");
 	ret = samsung_ea8076_f1s_on(ctx);
 	if (ret < 0) {
 		dev_err(dev, "Failed to initialize panel: %d\n", ret);
 		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 		return ret;
 	}
+	crux_boot_mark(CRUX_BOOT_MARK_PANEL_ENABLED);
+	crux_boot_note("panel-enable-done");
 
 	/* [crux] 初始化已经做完，把录制连同 DCS 包打出来给交接用 */
 	crux_rec_dump();
@@ -511,7 +521,7 @@ static struct samsung_ea8076_f1s *crux_dcs_ctx;
  *
  * 只在主动触发那一次动作（crux_armed），panic 等其它路径进来直接返回。
  */
-void crux_panel_frames_ready(void)
+static void crux_panel_frames_ready(void)
 {
 	struct samsung_ea8076_f1s *ctx = crux_dcs_ctx;
 
@@ -678,6 +688,8 @@ static int samsung_ea8076_f1s_probe(struct mipi_dsi_device *dsi)
 	struct samsung_ea8076_f1s *ctx;
 	int ret;
 
+	crux_boot_mark(CRUX_BOOT_MARK_PANEL_PROBE);
+	crux_boot_note("panel-probe-start");
 	ctx = devm_drm_panel_alloc(dev, struct samsung_ea8076_f1s, panel,
 				   &samsung_ea8076_f1s_panel_funcs,
 				   DRM_MODE_CONNECTOR_DSI);
@@ -785,15 +797,19 @@ static int samsung_ea8076_f1s_probe(struct mipi_dsi_device *dsi)
 		return dev_err_probe(dev, PTR_ERR(ctx->bl),
 				     "Failed to register backlight\n");
 
+	crux_dsi_register_panel_frames_ready(crux_panel_frames_ready);
 	drm_panel_add(&ctx->panel);
 
 	ret = mipi_dsi_attach(dsi);
 	if (ret < 0) {
+		crux_dsi_register_panel_frames_ready(NULL);
 		cancel_delayed_work_sync(&ctx->display_on_work);
 		drm_panel_remove(&ctx->panel);
 		return dev_err_probe(dev, ret, "Failed to attach to DSI host\n");
 	}
 
+	crux_boot_mark(CRUX_BOOT_MARK_PANEL_PROBED);
+	crux_boot_note("panel-probe-done");
 	return 0;
 }
 
@@ -802,6 +818,7 @@ static void samsung_ea8076_f1s_remove(struct mipi_dsi_device *dsi)
 	struct samsung_ea8076_f1s *ctx = mipi_dsi_get_drvdata(dsi);
 	int ret;
 
+	crux_dsi_register_panel_frames_ready(NULL);
 	ret = mipi_dsi_detach(dsi);
 	if (ret < 0)
 		dev_err(&dsi->dev, "Failed to detach from DSI host: %d\n", ret);

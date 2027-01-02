@@ -6,6 +6,7 @@
  */
 
 #include <linux/dma-mapping.h>
+#include <linux/crux_shutdown.h>
 #include <linux/moduleparam.h>
 #include <linux/platform_device.h>
 #include <linux/fault-inject.h>
@@ -1263,6 +1264,7 @@ static int __init msm_drm_register(void)
 	if (!modeset)
 		return -EINVAL;
 
+	crux_boot_mark(CRUX_BOOT_MARK_MSM_DRM);
 	DBG("init");
 	msm_mdp_register();
 	msm_dpu_register();

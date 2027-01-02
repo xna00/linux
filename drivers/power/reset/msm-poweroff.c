@@ -29,6 +29,11 @@ module_param(pshold_restart, bool, 0644);
 MODULE_PARM_DESC(pshold_restart,
 		 "restart via PS_HOLD power cut (default on; off falls back to PSCI)");
 
+static bool warm_restart;
+module_param(warm_restart, bool, 0644);
+MODULE_PARM_DESC(warm_restart,
+		 "use PMIC warm reset for restart (keeps DDR/ramoops; default off)");
+
 /*
  * [crux] 代理驱动的最后一步：写 0 到 ps_hold 寄存器放掉 PMIC 的 PS_HOLD，
  * PMIC 随即切掉所有供电轨（含外挂模组），整机真断电。写完就没打算回来：
@@ -53,6 +58,18 @@ static int msm_pshold_step(enum crux_shutdown_action action, void *data)
 
 	if (action == CRUX_SHUTDOWN_RESTART && !pshold_restart)
 		return -EOPNOTSUPP;
+
+	if (action == CRUX_SHUTDOWN_RESTART) {
+		if (warm_restart) {
+			crux_pon_force_warm_reset();
+			crux_shutdown_report("msm-pshold",
+					     "PON type forced to WARM_RESET before cut");
+		} else {
+			crux_pon_force_type(false);
+			crux_shutdown_report("msm-pshold",
+					     "PON type forced to HARD_RESET before cut");
+		}
+	}
 
 	/*
 	 * [crux 2026-09-25] 这条路不经过 kernel_power_off()，所以 pm8941 那条

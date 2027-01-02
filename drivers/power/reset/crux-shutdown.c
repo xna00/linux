@@ -39,6 +39,7 @@
 #include <linux/of_address.h>
 #include <linux/string.h>
 #include <linux/stdarg.h>
+#include <linux/kstrtox.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/crux_shutdown.h>
 #include <linux/firmware/qcom/qcom_scm.h>
@@ -62,9 +63,19 @@ static void __iomem *crux_imem_reason;
 /* [crux 2026-09-25] 关机留痕字：上一轮有没有跑到触控的关机回调 */
 static void __iomem *crux_imem_parked;
 #define CRUX_PARKED_MAGIC 0x46540000	/* 上半字标记 "FT"，低半字放来源位 */
+/* [crux 2027-01-02] 启动阶段留痕：crux_parked 后一个字，高 16 位魔数、低 16 位阶段 */
+#define CRUX_BOOT_MARK_MAGIC	0x43580000	/* "CX" */
+#define CRUX_BOOT_MARK_MASK	0xffff
+static void __iomem *crux_imem_mark;
+static bool crux_imem_ready;
 static int crux_last_err;
 static bool crux_cut_started;
 static struct kobject *crux_shutdown_kobj;
+
+static bool warm_restart;
+module_param(warm_restart, bool, 0644);
+MODULE_PARM_DESC(warm_restart,
+		 "use PMIC warm reset (PS_HOLD cut) for restart; keeps DDR/ramoops");
 
 /*
  * [crux 2026-10-19] SM8150 的 PS_HOLD 寄存器（APCS 区）。
@@ -139,6 +150,84 @@ void crux_shutdown_report(const char *name, const char *fmt, ...)
 	va_end(args);
 }
 EXPORT_SYMBOL_GPL(crux_shutdown_report);
+
+/* [crux 2027-01-02] 重启是否走 PMIC warm reset（供 pm8941-pwrkey 的 reboot notifier 查询） */
+bool crux_shutdown_warm_restart(void)
+{
+	return warm_restart;
+}
+EXPORT_SYMBOL_GPL(crux_shutdown_warm_restart);
+
+static const char *crux_boot_mark_name(u32 stage)
+{
+	switch (stage) {
+	case CRUX_BOOT_MARK_EARLY:
+		return "early-kernel";
+	case CRUX_BOOT_MARK_AGENT:
+		return "shutdown-agent";
+	case CRUX_BOOT_MARK_MSM_DRM:
+		return "msm-drm-init";
+	case CRUX_BOOT_MARK_DSI_PROBE:
+		return "dsi-probe";
+	case CRUX_BOOT_MARK_DSI_PROBED:
+		return "dsi-probed";
+	case CRUX_BOOT_MARK_PANEL_PROBE:
+		return "panel-probe";
+	case CRUX_BOOT_MARK_PANEL_PROBED:
+		return "panel-probed";
+	case CRUX_BOOT_MARK_PANEL_PREPARE:
+		return "panel-prepare";
+	case CRUX_BOOT_MARK_PANEL_PREPARED:
+		return "panel-prepared";
+	case CRUX_BOOT_MARK_PANEL_ENABLE:
+		return "panel-enable";
+	case CRUX_BOOT_MARK_PANEL_ENABLED:
+		return "panel-enabled";
+	case CRUX_BOOT_MARK_INITRAMFS:
+		return "initramfs";
+	case CRUX_BOOT_MARK_USERSPACE:
+		return "userspace";
+	case CRUX_BOOT_MARK_REBOOT_NOTIFY:
+		return "reboot-notify";
+	case CRUX_BOOT_MARK_RESET_CUT:
+		return "reset-cut";
+	default:
+		return "?";
+	}
+}
+
+/* 原子上下文安全：只写一个 IMEM 字 */
+void crux_boot_mark(u32 stage)
+{
+	if (!crux_imem_mark)
+		return;
+	writel(CRUX_BOOT_MARK_MAGIC | (stage & CRUX_BOOT_MARK_MASK),
+	       crux_imem_mark);
+}
+EXPORT_SYMBOL_GPL(crux_boot_mark);
+
+/*
+ * [crux 2027-01-02] IMEM 在 warm reset 后会被清掉，所以进程上下文里的阶段
+ * 另外追加到 rootfs 文件（initramfs 也往同一个文件写）。卡住后冷重启仍能读到最后一行。
+ */
+void crux_boot_note(const char *tag)
+{
+	struct file *f;
+	loff_t pos = 0;
+	char buf[128];
+	int n;
+
+	if (!tag)
+		return;
+	f = filp_open("/var/log/crux-boot-stage",
+		      O_WRONLY | O_CREAT | O_APPEND, 0644);
+	if (IS_ERR(f))
+		return;
+	n = scnprintf(buf, sizeof(buf), "kernel %s\n", tag);
+	kernel_write(f, buf, n, &pos);
+	filp_close(f, NULL);
+}
+EXPORT_SYMBOL_GPL(crux_boot_note);
 
 /* 层一：device_shutdown 每处理完一个设备调一次 */
 void crux_shutdown_device(const char *dev, const char *drv, bool has_cb, u64 usec)
@@ -375,23 +464,34 @@ static void crux_force_cut_arm(unsigned int ms, bool off)
 		 off ? "poweroff" : "restart");
 }
 
+static void crux_report_flush_file(const char *tag);
+
 /*
  * reboot notifier 在 kernel_shutdown_prepare() 里、device_shutdown() 之前跑，
  * 所以这条线是“设备拆除阶段卡住”的唯一兜底。
+ *
+ * [crux 2027-01-02] priority = -1：pm8941-pwrkey 的 notifier（priority 0）先把
+ * PON type 写进 report，这里再落盘，确保重启前那次 PON 定向的结果能被下一轮看到。
  */
 static int crux_force_cut_notify(struct notifier_block *nb, unsigned long action,
 				 void *data)
 {
-	if (action == SYS_POWER_OFF)
+	if (action == SYS_POWER_OFF) {
+		crux_boot_mark(CRUX_BOOT_MARK_REBOOT_NOTIFY);
 		crux_force_cut_arm(CRUX_FORCE_CUT_KERNEL_MS, true);
-	else if (action == SYS_RESTART)
+		crux_report_flush_file("reboot-notify");
+	} else if (action == SYS_RESTART) {
+		crux_boot_mark(CRUX_BOOT_MARK_REBOOT_NOTIFY);
 		crux_force_cut_arm(CRUX_FORCE_CUT_KERNEL_MS, false);
+		crux_report_flush_file("reboot-notify");
+	}
 
 	return NOTIFY_DONE;
 }
 
 static struct notifier_block crux_force_cut_nb = {
 	.notifier_call = crux_force_cut_notify,
+	.priority = -1,
 };
 
 static void crux_critical_init(void)
@@ -431,6 +531,9 @@ static int crux_imem_init(void)
 	void __iomem *base;
 	u32 reg[2];
 	int ret;
+
+	if (crux_imem_ready)
+		return 0;
 
 	np = of_find_compatible_node(NULL, NULL, "qcom,msm-imem");
 	if (!np)
@@ -479,11 +582,40 @@ static int crux_imem_init(void)
 	if (!crux_imem_parked)
 		crux_imem_parked = base + 0x868;	/* 实测唯一的连续零区起点 */
 	crux_imem_reason = crux_imem_parked + 4;	/* 自己的 reason 字，紧挨着 */
+	/* [crux 2027-01-02] 启动阶段字，紧挨着 reason（0x870） */
+	crux_imem_mark = crux_imem_parked + 8;
+	crux_imem_ready = true;
 
 	/* [crux 2026-09-25] np 一直留到子节点都查完再放，之前是在这之前就 put 了 */
 	of_node_put(np);
 	return 0;
 }
+
+/*
+ * [crux 2027-01-02] 尽早映射 IMEM 并读出上一轮留下的启动阶段。
+ * postcore_initcall 早于所有 device_initcall（panel / msm_drm / shutdown agent），
+ * 所以如果设备卡在更早的启动阶段，这里会看到上一轮的 reset-cut/initramfs 等值；
+ * 如果已经走到这里，就写 EARLY，之后再逐步推进。
+ */
+static int __init crux_boot_mark_init(void)
+{
+	u32 v, stage;
+
+	if (crux_imem_init())
+		return 0;
+
+	v = readl(crux_imem_mark);
+	stage = v & CRUX_BOOT_MARK_MASK;
+	if ((v & 0xffff0000) == CRUX_BOOT_MARK_MAGIC)
+		pr_info("[crux] boot mark: previous=0x%04x (%s)\n",
+			stage, crux_boot_mark_name(stage));
+	else
+		pr_info("[crux] boot mark: previous=0x%08x (invalid)\n", v);
+
+	crux_boot_mark(CRUX_BOOT_MARK_EARLY);
+	return 0;
+}
+postcore_initcall(crux_boot_mark_init);
 
 /*
  * [crux 2026-09-25] 触控关机回调的留痕：把魔术字写进 IMEM，扛得住真断电，
@@ -582,11 +714,40 @@ static ssize_t prepare_store(struct kobject *kobj, struct kobj_attribute *attr,
 	return count;
 }
 
+static ssize_t boot_mark_show(struct kobject *kobj, struct kobj_attribute *attr,
+			      char *buf)
+{
+	u32 v = crux_imem_mark ? readl(crux_imem_mark) : 0;
+	u32 stage = v & CRUX_BOOT_MARK_MASK;
+
+	if (!crux_imem_mark)
+		return sysfs_emit(buf, "no-imem\n");
+	if ((v & 0xffff0000) != CRUX_BOOT_MARK_MAGIC)
+		return sysfs_emit(buf, "invalid 0x%08x\n", v);
+	return sysfs_emit(buf, "0x%04x %s\n", stage, crux_boot_mark_name(stage));
+}
+
+static ssize_t boot_mark_store(struct kobject *kobj, struct kobj_attribute *attr,
+			       const char *buf, size_t count)
+{
+	u32 stage;
+	int ret;
+
+	ret = kstrtou32(buf, 0, &stage);
+	if (ret)
+		return ret;
+	crux_boot_mark(stage);
+	return count;
+}
+
 static struct kobj_attribute attr_report = __ATTR_RO(report);
 static struct kobj_attribute attr_stage = __ATTR_RO(stage);
 static struct kobj_attribute attr_reason = __ATTR_RW(reason);
 static struct kobj_attribute attr_prepare = __ATTR(prepare, 0200, NULL,
 						   prepare_store);
+static struct kobj_attribute attr_boot_mark = __ATTR(boot_mark, 0644,
+						     boot_mark_show,
+						     boot_mark_store);
 
 static ssize_t parked_show(struct kobject *kobj, struct kobj_attribute *attr,
 			   char *buf)
@@ -623,6 +784,7 @@ static struct attribute *crux_shutdown_attrs[] = {
 	&attr_reason.attr,
 	&attr_prepare.attr,
 	&attr_parked.attr,
+	&attr_boot_mark.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(crux_shutdown);
@@ -798,14 +960,28 @@ static int crux_restart(struct sys_off_data *data)
 	crux_write_restart_reason(crux_reason);
 	crux_check_critical();
 	/*
-	 * [crux 2026-10-19] 重启前确认 PON 动作是硬复位，别被上一次关机留下的
-	 * SHUTDOWN 定向影响。
+	 * [crux 2027-01-02] PON type 已经在 reboot notifier（device_shutdown 之前）
+	 * 由 pm8941-pwrkey 按 warm_restart 配好。以前在这里（device_shutdown 之后）
+	 * 才写 SPMI，偶尔会读回 type=HARD（下一轮 PON 0x8c2=00），正是软重启偶发
+	 * 失败的一个来源。这里只负责把 PS_HOLD 拉低。
+	 * SM8150 没有 qcom,pshold 节点，msm_poweroff 的 step 从不注册，不能指望它来切。
 	 */
-	crux_pon_force_type(false);
-
 	crux_run_steps(CRUX_SHUTDOWN_VERIFY);
 	crux_run_steps(CRUX_SHUTDOWN_RESTART);
 	crux_print_tail();
+
+	if (warm_restart && crux_pshold) {
+		msleep(20);
+		pr_emerg("[crux] shutdown agent: warm reset, pulling PS_HOLD low @%#lx\n",
+			 crux_pshold_pa);
+		crux_shutdown_report("agent", "warm reset: PS_HOLD low @%#lx",
+				     crux_pshold_pa);
+		crux_halt_pmic_arbiter();
+		crux_boot_mark(CRUX_BOOT_MARK_RESET_CUT);
+		writel(0, crux_pshold);
+		for (;;)
+			mdelay(1000);
+	}
 
 	/* [crux 2026-10-19] 同上：走到这里说明没断电，交还给 PSCI/qcom-pon 重启 */
 	return NOTIFY_DONE;
@@ -861,7 +1037,7 @@ static int __init crux_shutdown_agent_init(void)
 	if (register_reboot_notifier(&crux_force_cut_nb))
 		pr_warn("[crux] shutdown agent: reboot notifier failed\n");
 
-
+	crux_boot_mark(CRUX_BOOT_MARK_AGENT);
 	pr_info("[crux] shutdown agent: ready\n");
 	return 0;
 }
